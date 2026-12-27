@@ -114,6 +114,15 @@ def flatten_val_nll_wandb_metrics(
     return metrics
 
 
+class _HostStagedTensor:
+    """Opaque wrapper so FSDP2 root pre-forward does not eagerly move CPU patches to CUDA."""
+
+    __slots__ = ("tensor",)
+
+    def __init__(self, tensor: torch.Tensor) -> None:
+        self.tensor = tensor
+
+
 def _bucket_stats(nll_all: torch.Tensor, corr_all: torch.Tensor, mask_b: torch.Tensor) -> list[float | int]:
     cnt = int(mask_b.sum().item())
     if cnt == 0:
@@ -189,24 +198,24 @@ def evaluate_offline_val_nll(
                     if ep["images"]:
                         proc = img_proc.preprocess(ep["images"])
                         mm_inputs = {
-                            "vision_patches_bthwc": proc["vision_patches_bthwc"],
+                            "vision_patches_bthwc": _HostStagedTensor(proc["vision_patches_bthwc"]),
                             "vision_grid_thw": proc["vision_grid_thw"],
                             "mm_image_positions": torch.tensor(ep["mm_vision_positions"], dtype=torch.long),
                         }
 
-                    hidden = model(tokens, positions, multimodal_train_inputs=mm_inputs, return_hidden=True)
-                    hidden = hidden.reshape(-1, hidden.shape[-1])
-
                     roles_t = torch.from_numpy(roles_np).to(device=device)
                     sup_pos = torch.nonzero(roles_t > 0, as_tuple=True)[0]
                     sup_pos = sup_pos[sup_pos >= 1]
-                    h_sel = hidden.index_select(0, sup_pos - 1)
                     tgt_sel = tokens.index_select(0, sup_pos)
                     role_sel = roles_t.index_select(0, sup_pos)
 
-                    nll_all, corr_all = model.lm_head(
-                        h_sel,
-                        tiled_eval_spec=(tgt_sel, unpadded_vocab, cap, tile_size),
+                    # Execute norm + tiled lm_head inside one root forward pass so FSDP2's grouped
+                    # norm+lm_head unit completes cleanly under no_grad().
+                    nll_all, corr_all = model(
+                        tokens,
+                        positions,
+                        multimodal_train_inputs=mm_inputs,
+                        tiled_eval_targets=(sup_pos, tgt_sel, tile_size),
                     )
                     local_rows.append(
                         {
@@ -231,22 +240,28 @@ def evaluate_offline_val_nll(
                             "framing": _bucket_stats(nll_all, corr_all, role_sel == ROLE_FRAMING),
                         }
                     )
-                    del hidden, h_sel, nll_all, corr_all, tokens, positions, mm_inputs
+                    del nll_all, corr_all, tokens, positions, mm_inputs, roles_t, sup_pos, tgt_sel, role_sel
                 else:
-                    # Lockstep dummy rank participation for FSDP2/EP=8 AllToAll + lm_head unshard.
+                    # Lockstep dummy rank participation for FSDP2/EP=8 AllToAll + grouped norm/lm_head.
                     pad_tokens = torch.zeros((_PAD_SEQ_LEN,), dtype=torch.long, device=device)
                     pad_positions = torch.arange(_PAD_SEQ_LEN, dtype=torch.long, device=device)
-                    hidden = model(pad_tokens, pad_positions, return_hidden=True)
-                    hidden = hidden.reshape(-1, hidden.shape[-1])
-                    empty_tgt = torch.empty((0,), dtype=torch.long, device=device)
-                    model.lm_head(
-                        hidden[:0],
-                        tiled_eval_spec=(empty_tgt, unpadded_vocab, cap, tile_size),
+                    empty_idx = torch.empty((0,), dtype=torch.long, device=device)
+                    model(
+                        pad_tokens,
+                        pad_positions,
+                        tiled_eval_targets=(empty_idx, empty_idx, tile_size),
                     )
-                    del hidden, pad_tokens, pad_positions, empty_tgt
+                    del pad_tokens, pad_positions, empty_idx
+    finally:
+        try:
+            from torch.distributed.fsdp import FSDPModule
+
+            for mod in model.modules():
+                if isinstance(mod, FSDPModule):
+                    mod.reshard()
+        except Exception:
             if reshard_fn is not None:
                 reshard_fn()
-    finally:
         if hasattr(model, "activation_checkpoint"):
             model.activation_checkpoint = orig_ckpt
         for buf, orig_val in saved_router_counts:
@@ -255,13 +270,13 @@ def evaluate_offline_val_nll(
         if device.type == "cuda":
             torch.cuda.empty_cache()
 
-    wall_sec = time.monotonic() - t0
     if dist.is_initialized() and world_size > 1:
         gathered: list[list[dict[str, Any]]] = [None] * world_size  # type: ignore[list-item]
         dist.all_gather_object(gathered, local_rows)
         all_rows = [row for part in gathered for row in part]
     else:
         all_rows = list(local_rows)
+    wall_sec = time.monotonic() - t0
 
     if rank != 0:
         return None

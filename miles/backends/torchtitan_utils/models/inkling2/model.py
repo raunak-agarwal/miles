@@ -4,6 +4,7 @@ import re
 import weakref
 from collections import deque
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -261,8 +262,11 @@ class _AsyncActivationOffloadPool:
         entry: _OffloadedActivation = payload
         # Allocate on the main compute stream so freed activation blocks return to the main allocator pool
         # instead of being stranded on h2d_stream (prevents expandable_segments fragmentation at 348k).
+        consumer = torch.cuda.current_stream(device)
         restored = torch.empty(entry.shape, dtype=entry.dtype, device=device)
         flat_out = restored.view(-1)
+        # Ensure any prior compute-stream ops on reused allocator storage finish before H2D writes into it.
+        self.h2d_stream.wait_stream(consumer)
         with torch.cuda.stream(self.h2d_stream):
             self.h2d_stream.wait_event(entry.d2h_ready)
             offset = 0
@@ -273,7 +277,6 @@ class _AsyncActivationOffloadPool:
             h2d_done = self.h2d_stream.record_event()
         entry.last_h2d_done = h2d_done
         entry._recycle_state[0] = h2d_done
-        consumer = torch.cuda.current_stream(device)
         consumer.wait_event(h2d_done)
         return restored
 _ROW_NORM_PARAM = re.compile(
@@ -939,6 +942,9 @@ class Inkling2Model(Decoder):
         image_token_id = getattr(self, "image_placeholder_token_id", IMAGE_PLACEHOLDER_TOKEN_ID)
         expected_positions = torch.nonzero(tokens == image_token_id, as_tuple=True)[0]
         patches = multimodal_train_inputs.get("vision_patches_bthwc")
+        # Allow host-staged non-Tensor wrapper so FSDP2 root pre-forward does not eagerly move all patches to CUDA.
+        if hasattr(patches, "tensor"):
+            patches = patches.tensor
         raw_positions = multimodal_train_inputs.get("mm_image_positions")
         has_patches = patches is not None and patches.numel() > 0
         has_positions = raw_positions is not None and raw_positions.numel() > 0
@@ -1078,9 +1084,10 @@ class Inkling2Model(Decoder):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
-        multimodal_train_inputs: dict[str, torch.Tensor] | None = None,
+        multimodal_train_inputs: dict[str, Any] | None = None,
         return_hidden: bool = False,
-    ) -> torch.Tensor:
+        tiled_eval_targets: tuple[torch.Tensor, torch.Tensor, int] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         assert positions is not None and positions.ndim == 1, "Inkling2 trains on one packed sequence"
         docs = PackedDocs.build(positions, n_floor=self.log_scaling_n_floor, alpha=self.log_scaling_alpha)
         seq_len = int(tokens.shape[0])
@@ -1148,6 +1155,13 @@ class Inkling2Model(Decoder):
                 layer, blocks, partial, docs, seq_len=max_seq_len, moe_chunks=moe_chunks, offload_pool=offload_pool
             )
         hidden = self.norm(block_attn_res(blocks, partial, self.output_query()))
+        if tiled_eval_targets is not None:
+            sup_pos, tgt_sel, tile_size = tiled_eval_targets
+            h_sel = hidden.index_select(0, sup_pos - 1) if sup_pos.numel() > 0 else hidden[:0]
+            return self.lm_head(
+                h_sel,
+                tiled_eval_spec=(tgt_sel, self.unpadded_vocab_size, self.final_logit_softcapping, tile_size),
+            )
         if self._skip_lm_head or return_hidden:
             return hidden
         logits = self.lm_head(hidden)[..., : self.unpadded_vocab_size]

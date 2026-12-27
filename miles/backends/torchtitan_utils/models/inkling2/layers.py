@@ -70,8 +70,10 @@ def block_attn_res(
         or any(s.requires_grad for s in sources)
         or (partial_addend is not None and partial_addend.requires_grad)
     )
-    chunk_rows = min(max_rows_int32, _RES_MIX_CHUNK_ROWS) if needs_grad else max_rows_int32
-    if (needs_grad and tokens > chunk_rows) or (len(sources) > 1 and len(sources) * tokens * dim > _MAX_BMM_ELEMENTS):
+    chunk_rows = min(max_rows_int32, _RES_MIX_CHUNK_ROWS) if (needs_grad or sources[0].is_cuda) else max_rows_int32
+    if ((needs_grad or sources[0].is_cuda) and tokens > chunk_rows) or (
+        len(sources) > 1 and len(sources) * tokens * dim > _MAX_BMM_ELEMENTS
+    ):
         use_ckpt = needs_grad and tokens >= _RES_MIX_CHUNK_ROWS
 
         def _run_chunk(q: torch.Tensor, has_addend: bool, *tensors: torch.Tensor) -> torch.Tensor:

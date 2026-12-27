@@ -674,11 +674,17 @@ class MultimodalSftRollout(BaseRolloutFn):
             return self.expander.known_token_id(modality)
         tok = self.tito.tokenizer
         unk_id = getattr(tok, "unk_token_id", None)
-        candidates = ("<image>", "<|image_pad|>", "<image_soft_token>") if modality == "image" else ("<video>", "<|video_pad|>")
+        candidates = (
+            ("<|unused_200054|>", "<image>", "<|image_pad|>", "<image_soft_token>")
+            if modality == "image"
+            else ("<video>", "<|video_pad|>")
+        )
         for token_str in candidates:
             tid = tok.convert_tokens_to_ids(token_str)
             if isinstance(tid, int) and tid >= 0 and tid != unk_id:
                 return tid
+        if modality == "image" and getattr(self.args, "tito_model", None) == "inkling":
+            return 200054
         return None
 
     def _validate_media_enabled(self, media: Mapping[str, list[str]]) -> None:

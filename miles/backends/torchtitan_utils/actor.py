@@ -276,10 +276,32 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
             self._lora_checkpoint.save(rollout_id, save_root=save_root, weight_version=self._published_weight_version)
             return None
         if self.args.save_hf is not None:
+            from pathlib import Path
+
+            hf_dst = self.args.save_hf.format(rollout_id=rollout_id)
+            hf_p = Path(hf_dst).resolve()
+            checkpointer = self.trainer.engine.checkpointer
+            for root in (save_root, self.args.backend.save):
+                if root:
+                    root_p = Path(root).resolve()
+                    titan_p = root_p / "torchtitan"
+                    if hf_p == root_p or root_p.is_relative_to(hf_p) or hf_p.is_relative_to(titan_p) or titan_p.is_relative_to(hf_p):
+                        raise ValueError(
+                            f"Formatted --save-hf destination {hf_p} overlaps DCP checkpoint tree under {root_p}; "
+                            "use a disjoint directory for --save-hf"
+                        )
+            ckpt_folder = getattr(checkpointer, "folder", None)
+            if ckpt_folder:
+                ckpt_p = Path(ckpt_folder).resolve()
+                if hf_p == ckpt_p or hf_p.is_relative_to(ckpt_p) or ckpt_p.is_relative_to(hf_p):
+                    raise ValueError(
+                        f"Formatted --save-hf destination {hf_p} overlaps checkpointer folder {ckpt_p}; "
+                        "use a disjoint directory for --save-hf"
+                    )
             save_hf_checkpoint(
                 self.trainer,
                 hf_checkpoint=self.args.hf_checkpoint,
-                path=self.args.save_hf.format(rollout_id=rollout_id),
+                path=hf_dst,
             )
         checkpointer = self.trainer.engine.checkpointer
         # save_root holds the layout --save would: <root>/torchtitan/<role>/checkpoint/step-N
@@ -361,8 +383,21 @@ def _restore_row_norm_targets(
         return False
     payload = torch.load(src, map_location="cpu", weights_only=True)
     for part, saved in zip(model_parts, payload, strict=True):
-        if hasattr(part, "_row_norm_targets") and saved:
-            part._row_norm_targets = {k: v.to(device=device) for k, v in saved.items()}
+        if hasattr(part, "_row_norm_targets"):
+            if required and not saved:
+                raise ValueError(f"Saved row_norm_targets file {src} is empty for a model part")
+            if required and hasattr(part, "named_parameters"):
+                from miles.backends.torchtitan_utils.models.inkling2.model import _ROW_NORM_PARAM
+
+                expected = {n for n, p in part.named_parameters() if p.ndim >= 2 and _ROW_NORM_PARAM.search(n)}
+                missing = sorted(expected - set(saved.keys()))
+                if missing:
+                    raise ValueError(
+                        f"Saved row_norm_targets file {src} is missing {len(missing)} projected param(s), "
+                        f"first missing: {missing[:5]}"
+                    )
+            if saved:
+                part._row_norm_targets = {k: v.to(device=device) for k, v in saved.items()}
     return True
 
 

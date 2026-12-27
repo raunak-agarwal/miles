@@ -149,6 +149,55 @@ def test_save_hf_cannot_equal_or_enclose_save_dir(monkeypatch, tmp_path):
     validate_torchtitan_args(_args(save=str(save_dir), save_hf=str(tmp_path / "run" / "hf" / "step_{rollout_id}")))
 
 
+def test_offline_val_nll_cli_reaches_orchestrator_config(monkeypatch, tmp_path):
+    """P0.2 regression: --titan-val-nll-* flags parse into OrchestratorConfig.raw_torchtitan and are read by train.py."""
+    import sys
+
+    from miles.utils.orchestration_utils import parse_orchestrator_startup_info
+    import train as train_entrypoint
+
+    val_dir = tmp_path / "val_nll"
+    val_dir.mkdir()
+    (val_dir / "val_nll_dataset.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "test-val-nll",
+            "--train-backend",
+            "torchtitan",
+            "--titan-model-name",
+            "inkling2",
+            "--rollout-batch-size",
+            "2",
+            "--global-batch-size",
+            "2",
+            "--num-rollout",
+            "4",
+            "--actor-num-gpus-per-node",
+            "1",
+            "--micro-batch-size",
+            "1",
+            "--rollout-max-response-len",
+            "1024",
+            "--save",
+            str(tmp_path / "dcp"),
+            "--save-interval",
+            "2",
+            "--titan-val-nll-dir",
+            str(val_dir),
+            "--titan-val-nll-interval",
+            "2",
+        ],
+    )
+    orch_cfg = parse_orchestrator_startup_info().args
+    got_dir, got_interval = train_entrypoint._resolve_offline_val_nll_config(orch_cfg)
+    assert got_dir == str(val_dir)
+    assert got_interval == 2
+
+
 _PLATFORM_FACTS = (
     "dynamic_shapes",
     "compile_backend",

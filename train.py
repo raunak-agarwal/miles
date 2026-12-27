@@ -22,6 +22,22 @@ from miles.utils.tracking_utils import tracking as tracking_utils
 logger = logging.getLogger(__name__)
 
 
+def _resolve_offline_val_nll_config(args) -> tuple[str | None, int | None]:
+    # OrchestratorConfig holds TorchTitan flags under raw_torchtitan; unit tests or flat namespaces may use backend/args.
+    ns = (
+        getattr(args, "raw_torchtitan", None)
+        or getattr(args, "backend", None)
+        or args
+    )
+    val_dir = getattr(ns, "titan_val_nll_dir", None) or getattr(args, "titan_val_nll_dir", None)
+    val_interval = (
+        getattr(ns, "titan_val_nll_interval", None)
+        or getattr(args, "titan_val_nll_interval", None)
+        or getattr(args, "save_interval", None)
+    )
+    return val_dir, val_interval
+
+
 async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     args = startup_info.args
     assert not args.fully_async, "--fully-async requires the async driver: run train_async.py"
@@ -70,22 +86,16 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     eval_dispatcher = EvalDispatcher(args, actor_model, rollout_executor)
     disposer.add(eval_dispatcher.drain)
 
-    val_nll_dir = getattr(getattr(args, "backend", None), "titan_val_nll_dir", None) or getattr(
-        args, "titan_val_nll_dir", None
-    )
-    val_nll_interval = (
-        getattr(getattr(args, "backend", None), "titan_val_nll_interval", None)
-        or getattr(args, "titan_val_nll_interval", None)
-        or getattr(args, "save_interval", None)
-    )
+    val_nll_dir, val_nll_interval = _resolve_offline_val_nll_config(args)
 
     async def run_offline_val_nll(rollout_id: int, *, step: int, epoch: float, ensure_loaded: bool = False) -> None:
         if ensure_loaded and args.offload_train:
             await actor_model.onload()
         try:
             metrics = await actor_model.eval_offline_val_nll(rollout_id, step=step, epoch=epoch)
-            if metrics:
-                tracking_utils.log(args, metrics, step_key="eval/step")
+            if not metrics:
+                raise RuntimeError(f"Offline val NLL evaluation returned empty metrics at step={step}")
+            tracking_utils.log(args, metrics, step_key="eval/step")
         finally:
             if ensure_loaded and args.offload_train:
                 await actor_model.offload()
@@ -192,7 +202,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             rollout_id, val_nll_interval, num_rollout_per_epoch, args.num_rollout
         ):
             val_step = rollout_id + 1
-            epoch_denom = float(val_nll_interval or num_rollout_per_epoch or 1)
+            epoch_denom = float(num_rollout_per_epoch or getattr(args, "save_interval", None) or val_nll_interval or 1)
             await run_offline_val_nll(rollout_id, step=val_step, epoch=val_step / epoch_denom, ensure_loaded=False)
 
         # One predicate for both blocks: the handoff below exists to feed this eval on the last rollout.
