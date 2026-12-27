@@ -74,12 +74,19 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         await inference_controller.prepare_eval()
         await eval_dispatcher.dispatch(0, hf_dir=args.hf_checkpoint)
 
+    pure_sft = (
+        args.debug_train_only
+        and args.loss_type == "sft_loss"
+        and not args.offload_train
+        and not args.use_critic
+    )
+
     async def offload_train():
         if args.use_critic:
             return
         if args.offload_train:
             await actor_model.offload()
-        else:
+        elif not pure_sft:
             await actor_model.clear_memory()
 
     async def save(rollout_id, force_sync, save_subdir):

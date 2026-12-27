@@ -382,6 +382,10 @@ class TitanTrainer(Configurable):
         if self.config.row_norm_projection:
             for part in self.model_parts:
                 part.project_row_norms()
+        # TorchTitan disables automatic Python GC during init and expects scheduled collection in the train loop.
+        gc_runner = getattr(self.engine, "garbage_collector", None)
+        if gc_runner is not None:
+            gc_runner.run(self.engine.num_completed_steps + 1)
         return StepMetrics(
             grad_norm=float(grad_norm.item()), extra_metrics=self.engine.optim.lr_schedulers.get_metrics()
         )

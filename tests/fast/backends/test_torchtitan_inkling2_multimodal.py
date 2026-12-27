@@ -184,7 +184,7 @@ def _cpu_eager_relative_attention(
     q_THD: torch.Tensor,
     k_TKD: torch.Tensor,
     v_TKD: torch.Tensor,
-    rel_THE: torch.Tensor,
+    rel_HTE: torch.Tensor,
     docs,
     *,
     window: int | None,
@@ -202,10 +202,9 @@ def _cpu_eager_relative_attention(
     scores = torch.matmul(q, k.transpose(-1, -2)) * scale  # [H, T, T]
     idx = torch.arange(t, device=q.device)
     dist = idx[:, None] - idx[None, :]
-    extent = rel_THE.shape[-1]
+    extent = rel_HTE.shape[-1]
     valid_rel = (dist >= 0) & (dist < extent)
-    rel_HTE = rel_THE.float().permute(1, 0, 2)
-    bias = rel_HTE[:, idx[:, None], dist.clamp(0, extent - 1)]
+    bias = rel_HTE.float()[:, idx[:, None], dist.clamp(0, extent - 1)]
     scores = torch.where(valid_rel.unsqueeze(0), scores + bias, scores)
     mask = (dist >= 0) & (docs.doc_ids[:, None] == docs.doc_ids[None, :])
     if window is not None:
@@ -971,3 +970,529 @@ def test_privacy_redaction_canaries_and_sft_runtime_guards(
         )
         with pytest.raises(ValueError, match="conflicts with --apply-chat-template-kwargs"):
             asyncio.run(rollout_bad_eff(RolloutFnTrainInput(rollout_id=0)))
+
+
+def test_long_context_memory_optimizations_exact_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Chunked SoftcappedSwiGLU, direct [H, T, E] RelLogitsProj, split attn/MoE checkpointing, and
+    chunked MoE match eager reference outputs and gradients."""
+    from miles.backends.torchtitan_utils.models.inkling2 import layers as inkling2_layers
+    from miles.backends.torchtitan_utils.models.inkling2 import model as inkling2_model
+    from miles.backends.torchtitan_utils.models.inkling2.layers import RelLogitsProj, SoftcappedSwiGLU
+
+    # 1) Chunked SoftcappedSwiGLU forward & backward parity vs eager formula
+    torch.manual_seed(11)
+    monkeypatch.setattr(inkling2_layers, "_SWIGLU_CHUNK_ROWS", 7)
+    g0 = torch.randn(23, 16, dtype=torch.bfloat16)
+    u0 = torch.randn(23, 16, dtype=torch.bfloat16)
+    go = torch.randn(23, 16, dtype=torch.bfloat16)
+    act = SoftcappedSwiGLU(SoftcappedSwiGLU.Config(gate_cap=4.0, up_cap=25.0))
+
+    g_ref = g0.clone().requires_grad_(True)
+    u_ref = u0.clone().requires_grad_(True)
+    gf, uf = g_ref.float(), u_ref.float()
+    y_ref = (4.0 * torch.tanh(gf / 4.0) * torch.sigmoid(gf) * (25.0 * torch.tanh(uf / 25.0))).to(torch.bfloat16)
+    (y_ref.float() * go.float()).sum().backward()
+
+    g_opt = g0.clone().requires_grad_(True)
+    u_opt = u0.clone().requires_grad_(True)
+    y_opt = act._activation_fn(g_opt, u_opt)
+    (y_opt.float() * go.float()).sum().backward()
+
+    torch.testing.assert_close(y_opt, y_ref, rtol=0, atol=0)
+    torch.testing.assert_close(g_opt.grad, g_ref.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(u_opt.grad, u_ref.grad, rtol=1e-2, atol=1e-2)
+
+    # 2) RelLogitsProj direct [H, T, E] matches einsum("thd,de->hte")
+    proj = RelLogitsProj(RelLogitsProj.Config(d_rel=8, rel_extent=16))
+    with torch.no_grad():
+        proj.proj.normal_(std=0.2)
+    r = torch.randn(19, 4, 8, dtype=torch.bfloat16)
+    out_direct = proj(r)
+    out_einsum = torch.einsum("thd,de->hte", r, proj.proj.to(r.dtype))
+    assert tuple(out_direct.shape) == (4, 19, 16)
+    torch.testing.assert_close(out_direct, out_einsum, rtol=1e-2, atol=1e-2)
+
+    # 3) Full Inkling2Model with split attn checkpoint + chunked MoE matches unchunked eager model
+    monkeypatch.setattr(inkling2_layers, "relative_attention", _cpu_eager_relative_attention)
+    _, model = random_model(tmp_path / "ckpt")
+    model = as_trained(model)
+    model.train()
+    tokens = torch.randint(0, 64, (25,), dtype=torch.long)
+    positions = torch.arange(25, dtype=torch.long)
+
+    # Unchunked, non-checkpointed reference
+    model.activation_checkpoint = False
+    monkeypatch.setattr(inkling2_model, "_MOE_CHUNK_TOKENS", 1024)
+    model.zero_grad(set_to_none=True)
+    out_ref = model(tokens, positions)
+    out_ref.float().pow(2).mean().backward()
+    grads_ref = {k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None}
+
+    # Checkpointed (split attn/MoE) + chunked MoE + chunked block_attn_res + chunked controller + ckpt ShortConv
+    model.activation_checkpoint = True
+    monkeypatch.setattr(inkling2_model, "_MOE_CHUNK_TOKENS", 9)
+    monkeypatch.setattr(inkling2_layers, "_RES_MIX_CHUNK_ROWS", 8)
+    monkeypatch.setattr(inkling2_layers, "_SHORT_CONV_CKPT_MIN_TOKENS", 8)
+    monkeypatch.setattr(inkling2_layers, "_CONTROLLER_CHUNK_ROWS", 8)
+    model.zero_grad(set_to_none=True)
+    out_opt = model(tokens, positions)
+    out_opt.float().pow(2).mean().backward()
+    grads_opt = {k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None}
+
+    torch.testing.assert_close(out_opt, out_ref, rtol=1e-3, atol=1e-3)
+    assert set(grads_opt.keys()) == set(grads_ref.keys())
+    for k in grads_ref:
+        torch.testing.assert_close(grads_opt[k], grads_ref[k], rtol=2e-2, atol=2e-2)
+
+
+def test_global_attention_near_far_split_exact_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exact near/far global attention split: FarLayout coverage, _MergeNearFarAttention forward &
+    backward (out-only, lse-only, out+lse), and full relative_attention parity across single-doc,
+    packed multi-doc, boundary, all-short, and padding-tail layouts."""
+    from miles.backends.torchtitan_utils.models.inkling2 import layers as inkling2_layers
+    from miles.backends.torchtitan_utils.models.inkling2.layers import PackedDocs, _MergeNearFarAttention
+
+    monkeypatch.setattr(inkling2_layers, "_MERGE_CHUNK_ROWS", 5)
+
+    def _eager_branch(q_THD, k_TKD, v_TKD, *, score_mod, block_mask, scale, kernel_options):
+        del kernel_options
+        t_q, h, d = q_THD.shape
+        t_k, k_h, _ = k_TKD.shape
+        rep = h // k_h
+        k_exp = k_TKD.repeat_interleave(rep, dim=1)
+        v_exp = v_TKD.repeat_interleave(rep, dim=1)
+        scores = torch.einsum("qhd,khd->hqk", q_THD.float(), k_exp.float()) * scale
+        q_idx = torch.arange(t_q, device=q_THD.device)[:, None]
+        kv_idx = torch.arange(t_k, device=q_THD.device)[None, :]
+        # Build exact boolean mask from block_mask.mask_mod
+        mask_2d = block_mask.mask_mod(0, 0, q_idx, kv_idx)
+        if score_mod is not None:
+            for head in range(h):
+                scores[head] = score_mod(scores[head], 0, head, q_idx, kv_idx)
+        scores = scores.masked_fill(~mask_2d.unsqueeze(0), float("-inf"))
+        lse = torch.logsumexp(scores, dim=-1)  # [H, T]
+        probs = torch.softmax(scores, dim=-1)
+        out = torch.einsum("hqk,khd->qhd", probs, v_exp.float()).to(q_THD.dtype)
+        return out, lse.transpose(0, 1).float()
+
+    monkeypatch.setattr(inkling2_layers, "_flex_branch", _eager_branch)
+
+    extent = 8
+    h_q, h_kv, head_dim = 6, 2, 16
+    scale = head_dim**-0.5
+
+    position_cases = [
+        ("single_len_1", [0]),
+        ("single_len_7", list(range(7))),
+        ("single_len_8", list(range(8))),
+        ("single_len_9", list(range(9))),
+        ("single_len_19", list(range(19))),
+        ("single_padded_tail", list(range(16)) + [0, 0, 0]),
+        ("packed_all_short", [0, 1, 2, 0, 1, 2, 3, 4, 5, 6, 7]),
+        ("packed_mixed_and_pad", [0, 1, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0]),
+    ]
+
+    for name, pos_list in position_cases:
+        torch.manual_seed(42 + len(pos_list))
+        t = len(pos_list)
+        positions = torch.tensor(pos_list, dtype=torch.long)
+        docs_ref = PackedDocs.build(positions, n_floor=4, alpha=0.1)
+        docs_split = PackedDocs.build(positions, n_floor=4, alpha=0.1)
+
+        # Verify exact single_doc detection (both unpadded and trailing-zero padded)
+        layout = docs_split.far_layout(extent)
+        if name == "single_padded_tail":
+            assert layout.single_doc is True and layout.doc_len == 16 and layout.docs is not None
+        elif name.startswith("single_") and t > extent:
+            assert layout.single_doc is True and layout.doc_len == t and layout.docs is not None
+        elif name == "packed_all_short":
+            assert layout.docs is None
+
+        q0 = torch.randn(t, h_q, head_dim, dtype=torch.float32)
+        k0 = torch.randn(t, h_kv, head_dim, dtype=torch.float32)
+        v0 = torch.randn(t, h_kv, head_dim, dtype=torch.float32)
+        rel0 = torch.randn(h_q, t, extent, dtype=torch.float32) * 0.25
+        g_out_w = torch.randn(t, h_q, head_dim, dtype=torch.float32)
+        g_lse_w = torch.randn(t, h_q, dtype=torch.float32)
+
+        # Test all three objectives: out-only, lse-only, and out+lse!
+        for mode in ("out_only", "lse_only", "both"):
+            q_r, k_r, v_r, rel_r = (x.clone().requires_grad_(True) for x in (q0, k0, v0, rel0))
+            out_r, lse_r = inkling2_layers.relative_attention(
+                q_r, k_r, v_r, rel_r, docs_ref, window=None, scale=scale, split_global=False
+            )
+            q_s, k_s, v_s, rel_s = (x.clone().requires_grad_(True) for x in (q0, k0, v0, rel0))
+            out_s, lse_s = inkling2_layers.relative_attention(
+                q_s, k_s, v_s, rel_s, docs_split, window=None, scale=scale, split_global=True
+            )
+
+            torch.testing.assert_close(out_s, out_r, rtol=1e-5, atol=1e-5, msg=f"{name}/{mode} out")
+            torch.testing.assert_close(lse_s, lse_r, rtol=1e-5, atol=1e-5, msg=f"{name}/{mode} lse")
+
+            def _obj(o, l):
+                if mode == "out_only":
+                    return (o * g_out_w).sum()
+                if mode == "lse_only":
+                    return (l * g_lse_w).sum()
+                return (o * g_out_w).sum() + (l * g_lse_w).sum()
+
+            _obj(out_r, lse_r).backward()
+            _obj(out_s, lse_s).backward()
+            for label, gs, gr in (
+                ("dQ", q_s.grad, q_r.grad),
+                ("dK", k_s.grad, k_r.grad),
+                ("dV", v_s.grad, v_r.grad),
+                ("dRel", rel_s.grad, rel_r.grad),
+            ):
+                if gr is None:
+                    assert gs is None or gs.abs().max().item() == 0.0, f"{name}/{mode}/{label}: expected 0/None, got {gs}"
+                else:
+                    torch.testing.assert_close(gs, gr, rtol=1e-4, atol=1e-4, msg=f"{name}/{mode}/{label}")
+
+    # Direct FP64 autograd check on _MergeNearFarAttention (including -inf safety)
+    torch.manual_seed(7)
+    on = torch.randn(13, 4, 8, dtype=torch.float64, requires_grad=True)
+    ln = torch.randn(13, 4, dtype=torch.float64, requires_grad=True)
+    of = torch.randn(7, 4, 8, dtype=torch.float64, requires_grad=True)
+    lf = torch.randn(7, 4, dtype=torch.float64, requires_grad=True)
+    q_idx = torch.tensor([2, 4, 6, 8, 9, 11, 12], dtype=torch.long)
+    assert torch.autograd.gradcheck(
+        lambda a, b, c, d: _MergeNearFarAttention.apply(a, b, c, d, q_idx, 6),
+        (on, ln, of, lf),
+        eps=1e-6,
+        atol=1e-5,
+    )
+
+    # Real -inf LSE safety check: when far LSE is -inf, merged output/LSE equals near branch with zero NaN grads
+    on_inf = on.detach().clone().requires_grad_(True)
+    ln_inf = ln.detach().clone().requires_grad_(True)
+    of_inf = of.detach().clone().requires_grad_(True)
+    lf_inf = lf.detach().clone()
+    lf_inf[0, :] = float("-inf")
+    lf_inf = lf_inf.requires_grad_(True)
+    out_m, lse_m = _MergeNearFarAttention.apply(on_inf, ln_inf, of_inf, lf_inf, q_idx, 6)
+    torch.testing.assert_close(out_m[q_idx[0]], on_inf[q_idx[0]], rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(lse_m[q_idx[0]], ln_inf[q_idx[0]], rtol=1e-6, atol=1e-6)
+    (out_m.sum() + lse_m.sum()).backward()
+    for g in (on_inf.grad, ln_inf.grad, of_inf.grad, lf_inf.grad):
+        assert torch.isfinite(g).all(), f"Non-finite gradient under -inf LSE: {g}"
+    assert of_inf.grad[0].abs().max().item() == 0.0
+    assert lf_inf.grad[0].abs().max().item() == 0.0
+
+    # Verify FA4 short-tail / no-full-block routing guard in relative_attention
+    recorded_far: list[tuple[dict | None, tuple[int, int]]] = []
+
+    def _recording_branch(q_THD, k_TKD, v_TKD, *, score_mod, block_mask, scale, kernel_options):
+        if score_mod is None:
+            recorded_far.append((kernel_options, block_mask.BLOCK_SIZE))
+        t_q, h, d = q_THD.shape
+        return torch.zeros(t_q, h, d, dtype=q_THD.dtype), torch.zeros(t_q, h, dtype=torch.float32)
+
+    monkeypatch.setattr(inkling2_layers, "_flex_branch", _recording_branch)
+    monkeypatch.setattr(inkling2_layers, "_flex_kernel_options", lambda branch, is_cuda: {"BACKEND": "FLASH"} if branch == "far" else {"BACKEND": "TRITON"})
+    for pos_list, expect_backend, expect_bs in [
+        (list(range(20)), "TRITON", 128),  # far_len=12 < 512 -> TRITON/128
+        (list(range(260)) + list(range(260)) + list(range(260)), "TRITON", 128),  # far_len=756 >= 512, but no 256x256 full block -> TRITON/128
+        (list(range(520)), "FLASH", 256),  # far_len=512 >= 512 with full 256x256 block -> FLASH/256
+    ]:
+        recorded_far.clear()
+        pos_t = torch.tensor(pos_list, dtype=torch.long)
+        d_obj = PackedDocs.build(pos_t, n_floor=4, alpha=0.1)
+        t_len = len(pos_list)
+        inkling2_layers.relative_attention(
+            torch.zeros(t_len, 2, 4),
+            torch.zeros(t_len, 2, 4),
+            torch.zeros(t_len, 2, 4),
+            torch.zeros(2, t_len, extent),
+            d_obj,
+            window=None,
+            scale=0.5,
+            split_global=True,
+        )
+        assert recorded_far == [({"BACKEND": expect_backend}, (expect_bs, expect_bs))]
+
+
+def test_flat_hybrid_nested_checkpoint_parity_and_recompute_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flat sibling, hybrid, and nested checkpoint policies produce exact parameter gradients matching
+    uncheckpointed eager reference, and flat policy cuts attention forwards from 3x to 2x."""
+    from miles.backends.torchtitan_utils.models.inkling2 import layers as inkling2_layers
+    from miles.backends.torchtitan_utils.models.inkling2 import model as inkling2_model
+
+    monkeypatch.setattr(inkling2_layers, "relative_attention", _cpu_eager_relative_attention)
+    _, model = random_model(tmp_path / "ckpt")
+    model = as_trained(model)
+    model.train()
+    tokens = torch.randint(0, 64, (21,), dtype=torch.long)
+    positions = torch.arange(21, dtype=torch.long)
+
+    # Uncheckpointed eager reference
+    model.activation_checkpoint = False
+    monkeypatch.setattr(inkling2_model, "_MOE_CHUNK_TOKENS", 1024)
+    model.zero_grad(set_to_none=True)
+    out_ref = model(tokens, positions)
+    out_ref.float().pow(2).mean().backward()
+    grads_ref = {k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None}
+
+    attn_calls_by_policy: dict[str, int] = {}
+    orig_attn_subblock = inkling2_model.Inkling2Block._run_attn_subblock
+
+    for policy in ("nested", "flat", "hybrid"):
+        monkeypatch.setenv("INKLING2_CHECKPOINT_POLICY", policy)
+        monkeypatch.setenv("INKLING2_FLAT_LOCAL_MAX_TOKENS", "10")  # exercise hybrid split (seq_len=21 > 10)
+        count = [0]
+
+        def _counting_attn(self_blk, *a, **kw):
+            count[0] += 1
+            return orig_attn_subblock(self_blk, *a, **kw)
+
+        monkeypatch.setattr(inkling2_model.Inkling2Block, "_run_attn_subblock", _counting_attn)
+        model.activation_checkpoint = True
+        model.zero_grad(set_to_none=True)
+        out = model(tokens, positions)
+        out.float().pow(2).mean().backward()
+        grads = {k: p.grad.clone() for k, p in model.named_parameters() if p.grad is not None}
+        attn_calls_by_policy[policy] = count[0]
+
+        torch.testing.assert_close(out, out_ref, rtol=1e-3, atol=1e-3, msg=f"policy={policy}")
+        assert set(grads.keys()) == set(grads_ref.keys())
+        for k in grads_ref:
+            torch.testing.assert_close(grads[k], grads_ref[k], rtol=2e-2, atol=2e-2, msg=f"policy={policy} {k}")
+
+    # Nested runs 3x attention forwards (1 fwd + 2 recomputes); flat runs exactly 2x; hybrid sits strictly between.
+    n_visits = len(model.layers) + (model.num_passes - 1) * len(model.core)
+    assert attn_calls_by_policy["nested"] == 3 * n_visits
+    assert attn_calls_by_policy["flat"] == 2 * n_visits
+    assert attn_calls_by_policy["flat"] < attn_calls_by_policy["hybrid"] < attn_calls_by_policy["nested"]
+
+
+def test_partial_step_padding_rows_and_tokcache_sidecar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """is_padding_row=True yields exact num_rollouts/num_trained_rollouts=n_real on 8-rank DP shards,
+    and MultimodalSftRollout loads verified .tokcache sidecars identically to runtime TITO."""
+    import hashlib
+    import numpy as np
+    from miles.ray.rollout.train_data_conversion import (
+        can_precompute_dp_schedule,
+        convert_samples_to_train_data,
+        split_train_data_by_dp,
+    )
+    from miles.rollout.multimodal_sft_rollout import (
+        _PretokenizedSidecar,
+        _canonical_tokcache_row_sha256,
+        _compute_tokenizer_sha256,
+        _tokcache_payload_sha256,
+    )
+    from miles.utils.dp_schedule import TrainParallelConfig
+
+    # 1) 8-rank partial batch: 2 real rows + 6 padding rows -> num_rollouts == [2], num_trained_rollouts == [2]
+    samples = []
+    for i in range(2):
+        samples.append(
+            Sample(
+                tokens=[1, 2, 3, 4, 5, 6],
+                response_length=3,
+                loss_mask=[1, 1, 1],
+                reward=0.0,
+                index=i,
+                train_metadata={"sample_weight": 0.5 if i == 1 else 1.0},
+            )
+        )
+    for i in range(2, 8):
+        samples.append(
+            Sample(
+                tokens=[0, 0],
+                response_length=1,
+                loss_mask=[0],
+                reward=0.0,
+                index=i,
+                train_metadata={"sample_weight": 0.0, "is_padding_row": True},
+            )
+        )
+
+    conv_args = Namespace(
+        reward_key=None,
+        length_penalty_coeff=0.0,
+        reward_normalization=False,
+        advantage_estimator="grpo",
+        enable_sample_ownership_checker=False,
+        use_output_store=False,
+        rollout_top_logprobs_num=0,
+        use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        multimodal_token_space_processing=False,
+        use_dynamic_global_batch_size=False,
+        disable_rewards_normalization=True,
+        rewards_normalization=False,
+        custom_reward_post_process_path=None,
+        use_tis=False,
+        n_samples_per_prompt=1,
+        use_length_penalty=False,
+        overlong_buffer_len=0,
+        overlong_penalty_factor=0.0,
+        overlong_reward_penalty=False,
+        ci_test=False,
+        global_batch_size=8,
+        micro_batch_size=1,
+        use_dynamic_batch_size=False,
+        qkv_format="thd",
+        enable_witness=False,
+        debug_rollout_only=False,
+        true_on_policy_mode=False,
+        balance_data=False,
+        backend=Namespace(global_batch_size=8, micro_batch_size=1, bf16=True, fp16=False, compress_ratios=None),
+    )
+    td = convert_samples_to_train_data(conv_args, samples, {}, None, None)
+    assert td["is_padding_row"] == [False, False, True, True, True, True, True, True]
+    shards = split_train_data_by_dp(
+        conv_args,
+        td,
+        TrainParallelConfig(
+            dp_size=8,
+            cp_size=1,
+            vpp_size=1,
+            microbatch_group_size_per_vp_stage=1,
+            independent_dp=False,
+            supports_precomputed_schedule=False,
+        ),
+    )
+    assert len(shards) == 8
+    for r, shard in enumerate(shards):
+        assert shard["num_rollouts"] == [2]
+        assert shard["num_trained_rollouts"] == [2]
+        assert "rollout_mask_sums" in shard
+        assert shard["sample_weights"] == ([1.0] if r == 0 else [0.5] if r == 1 else [0.0])
+
+    # P0.2: even on text-only padded partial batches with supports_precomputed_schedule=True and
+    # balance_data=True, can_precompute_dp_schedule must return False so num_rollouts stays [2] (not [8]).
+    conv_args_bal = Namespace(**{**vars(conv_args), "balance_data": True, "multi_lora": False})
+    p_cfg_pre = TrainParallelConfig(
+        dp_size=8,
+        cp_size=1,
+        vpp_size=1,
+        microbatch_group_size_per_vp_stage=1,
+        independent_dp=False,
+        supports_precomputed_schedule=True,
+    )
+    assert can_precompute_dp_schedule(conv_args_bal, {**td, "is_padding_row": [False] * 8}, p_cfg_pre) is True
+    assert can_precompute_dp_schedule(conv_args_bal, td, p_cfg_pre) is False
+    shards_bal = split_train_data_by_dp(conv_args_bal, td, p_cfg_pre)
+    assert all(s["num_rollouts"] == [2] and s["num_trained_rollouts"] == [2] for s in shards_bal)
+
+    # 2) Verified .tokcache sidecar hit vs runtime TITO bit-for-bit parity + tamper fallback
+    if REAL_INKLING2_MINI_DIR.is_dir() and REAL_FIXTURE_JSONL.is_file():
+        from miles.utils.chat_template_utils.tito_tokenizer import resolve_fixed_chat_template
+
+        fixed_tpl, _ = resolve_fixed_chat_template("inkling")
+        row0 = json.loads(REAL_FIXTURE_JSONL.read_text(encoding="utf-8").splitlines()[0])
+
+        args_base = Namespace(
+            hf_checkpoint=str(REAL_INKLING2_MINI_DIR),
+            chat_template_path=fixed_tpl,
+            tito_model="inkling",
+            apply_chat_template_kwargs={"reasoning_effort": "max"},
+            multimodal_token_space_processing=True,
+            inline_media=False,
+            rollout_batch_size=1,
+            max_seq_len=400000,
+            prompt_data=str(tmp_path / "subset.jsonl"),
+            sglang=_sglang_config(enable_tsp=True),
+        )
+        # First get runtime TITO ground truth
+        s_rt = Sample(
+            prompt=row0["messages"],
+            metadata={**row0["metadata"], "tools": row0["tools"], "row_weight": 0.75},
+        )
+        r_rt = MultimodalSftRollout(
+            RolloutFnConstructorInput(args=args_base, data_source=SimpleNamespace(get_samples=lambda n: [[s_rt]]))
+        )
+        asyncio.run(r_rt(RolloutFnTrainInput(rollout_id=0)))
+        assert r_rt._tokcache_hits == 0 and r_rt._tokcache_misses == 1
+
+        # Build matching sidecar from the exact runtime ground truth (with npz_sha256 + payload_sha256)
+        full_mask = [0] * (len(s_rt.tokens) - s_rt.response_length) + list(s_rt.loss_mask)
+        t_arr = np.asarray(s_rt.tokens, dtype=np.int32)
+        m_arr = np.asarray(full_mask, dtype=np.uint8)
+        npz_path = tmp_path / "v0.tokcache.npz"
+        np.savez(
+            npz_path,
+            token_ids=t_arr,
+            loss_mask=m_arr,
+            offsets=np.asarray([0, len(s_rt.tokens)], dtype=np.int64),
+            response_lengths=np.asarray([s_rt.response_length], dtype=np.int32),
+        )
+        npz_sha = hashlib.sha256(npz_path.read_bytes()).hexdigest()
+        payload_sha = _tokcache_payload_sha256(t_arr, m_arr, s_rt.response_length)
+        tok_sha = _compute_tokenizer_sha256(REAL_INKLING2_MINI_DIR, fixed_tpl)
+        manifest_path = tmp_path / "v0.tokcache.json"
+        row_sha = _canonical_tokcache_row_sha256(row0["messages"], row0["tools"], row0["metadata"]["reasoning_effort"])
+        manifest_obj = {
+            "format_version": 1,
+            "npz_file": npz_path.name,
+            "npz_sha256": npz_sha,
+            "tokenizer_sha256": tok_sha,
+            "rows": {
+                "row_0": {
+                    "row_id": "row_0",
+                    "index": 0,
+                    "row_sha256": row_sha,
+                    "payload_sha256": payload_sha,
+                    "total_tokens": len(s_rt.tokens),
+                    "response_length": s_rt.response_length,
+                }
+            },
+        }
+        manifest_path.write_text(json.dumps(manifest_obj), encoding="utf-8")
+
+        # Tamper detection: altered payload_sha256 causes lookup miss; altered npz_sha256 raises on open
+        bad_payload_manifest = tmp_path / "v0_bad_payload.tokcache.json"
+        bad_obj = json.loads(json.dumps(manifest_obj))
+        bad_obj["rows"]["row_0"]["payload_sha256"] = "0" * 64
+        bad_payload_manifest.write_text(json.dumps(bad_obj), encoding="utf-8")
+        sc_bad_payload = _PretokenizedSidecar(bad_payload_manifest, tok_sha)
+        assert (
+            sc_bad_payload.lookup(
+                row_id="row_0",
+                messages=row0["messages"],
+                tools=row0["tools"],
+                reasoning_effort=row0["metadata"]["reasoning_effort"],
+            )
+            is None
+        )
+        bad_npz_manifest = tmp_path / "v0_bad_npz.tokcache.json"
+        bad_npz_obj = json.loads(json.dumps(manifest_obj))
+        bad_npz_obj["npz_sha256"] = "f" * 64
+        bad_npz_manifest.write_text(json.dumps(bad_npz_obj), encoding="utf-8")
+        with pytest.raises(ValueError, match="NPZ sha256 mismatch"):
+            _PretokenizedSidecar(bad_npz_manifest, tok_sha)
+
+        # Cached hit must match runtime TITO bit-for-bit without calling render_episode or MediaExpander
+        s_cached = Sample(
+            prompt=row0["messages"],
+            metadata={
+                **row0["metadata"],
+                "tools": row0["tools"],
+                "row_weight": 0.75,
+                "tokcache_row_id": "row_0",
+                "tokcache_manifest": str(manifest_path),
+            },
+        )
+        r_cached = MultimodalSftRollout(
+            RolloutFnConstructorInput(args=args_base, data_source=SimpleNamespace(get_samples=lambda n: [[s_cached]]))
+        )
+        asyncio.run(r_cached(RolloutFnTrainInput(rollout_id=0)))
+        assert r_cached._tokcache_hits == 1 and r_cached._tokcache_misses == 0
+        assert r_cached.expander is None  # never needed disk image expansion!
+        assert s_cached.tokens == s_rt.tokens
+        assert s_cached.loss_mask == s_rt.loss_mask
+        assert s_cached.response_length == s_rt.response_length
+        assert s_cached.multimodal_inputs == s_rt.multimodal_inputs
+        assert s_cached.train_metadata["sample_weight"] == 0.75
+
+        # Padding row through MultimodalSftRollout._fill
+        s_pad = Sample(prompt=[], metadata={"is_padding_row": True, "row_weight": 0.0})
+        asyncio.run(r_cached._fill(s_pad))
+        assert s_pad.loss_mask == [0]
+        assert s_pad.train_metadata["sample_weight"] == 0.0
+        assert s_pad.train_metadata["is_padding_row"] is True
+        assert s_pad.multimodal_inputs is None

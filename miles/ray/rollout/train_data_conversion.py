@@ -219,6 +219,10 @@ def convert_samples_to_train_data(
         train_data["sample_weights"] = [
             float((sample.train_metadata or {}).get("sample_weight", 1.0)) for sample in samples
         ]
+    if any((sample.train_metadata or {}).get("is_padding_row") for sample in samples):
+        train_data["is_padding_row"] = [
+            bool((sample.train_metadata or {}).get("is_padding_row", False)) for sample in samples
+        ]
 
     if any(sample.multimodal_train_inputs is not None for sample in samples):
         train_data["multimodal_train_inputs"] = [sample.multimodal_train_inputs for sample in samples]
@@ -451,6 +455,8 @@ def can_precompute_dp_schedule(
         return False
     if "multimodal_train_inputs" in data or "multimodal_inputs" in data:
         return False
+    if any(data.get("is_padding_row", ())):
+        return False
     if "rollout_ids" not in data:
         return False
     global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
@@ -564,7 +570,23 @@ def split_train_data_by_dp_raw(
         partitions = [sorted(p, key=lambda i: adapter_slots[i]) for p in partitions]
 
     shards = _package_shards(args, data, partitions)
-    if len(rows) < len(total_lengths):
+    padding_flags = data.get("is_padding_row")
+    if padding_flags is not None and any(padding_flags):
+        if getattr(getattr(args, "backend", None), "calculate_per_token_loss", False):
+            raise ValueError("is_padding_row partial batches require sample-mean loss (calculate_per_token_loss=False)")
+        gbs = int(data.get("dynamic_global_batch_size", args.global_batch_size))
+        if len(rows) != gbs:
+            raise ValueError(
+                f"is_padding_row batch requires exactly one physical global batch per rollout "
+                f"(got {len(rows)} rows vs global_batch_size={gbs})"
+            )
+        step_real_counts = [sum(1 for row_idx in rows if not padding_flags[row_idx])]
+        if step_real_counts[0] <= 0:
+            raise ValueError(f"Partial-step padding batch has an all-padding optimizer step: {step_real_counts}")
+        for shard in shards:
+            shard["num_rollouts"] = step_real_counts
+            shard["num_trained_rollouts"] = step_real_counts
+    elif len(rows) < len(total_lengths):
         _log_dp_schedule_trim(args=args, data=data, partitions=partitions)
         logger.info(
             f"Training-side DP schedule: num_samples={len(total_lengths)}, num_trained_rows={len(rows)}, "

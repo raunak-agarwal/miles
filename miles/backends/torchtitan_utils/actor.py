@@ -122,7 +122,12 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         if cp_rank0 and get_parallel_state().is_metrics_rank:
             init_tracking(args, primary=False)
 
-        _load_initial_checkpoint(self.trainer.engine, load=args.backend.load)
+        _load_initial_checkpoint(
+            self.trainer.engine,
+            load=args.backend.load,
+            model_parts=self.model_parts,
+            device=self.trainer.device,
+        )
         self._maybe_attach_vision_tower(self.model_parts, args.hf_checkpoint, device=self.trainer.device)
         iteration = None
         # only saves and --lora-adapter-path use it, and building it probes the layout collectively
@@ -278,6 +283,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         folder = os.path.join(save_root, os.path.relpath(checkpointer.folder, self.args.backend.save))
         with _checkpointer_folder(checkpointer, folder):
             self.trainer.engine.save_checkpoint(last_step=not self.args.backend.async_save)
+        _save_row_norm_targets(self.model_parts, folder=folder)
         if checkpointer.save_future is None:
             return None
         # else torchtitan's next save re-raises a failure finalize_save already reported
@@ -285,13 +291,53 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         return PendingSave(futures=[future], publish=lambda: None)
 
 
-def _load_initial_checkpoint(engine, *, load: str | None) -> None:
+def _row_norm_targets_path(folder: str, rank: int) -> str:
+    return os.path.join(folder, f"row_norm_targets_rank{rank}.pt")
+
+
+def _save_row_norm_targets(model_parts, *, folder: str) -> None:
+    payload = [
+        {k: v.detach().cpu() for k, v in getattr(part, "_row_norm_targets", {}).items()} for part in model_parts
+    ]
+    if not any(payload):
+        return
+    os.makedirs(folder, exist_ok=True)
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    dst = _row_norm_targets_path(folder, rank)
+    tmp = f"{dst}.tmp.{os.getpid()}"
+    torch.save(payload, tmp)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, dst)
+
+
+def _restore_row_norm_targets(model_parts, *, folder: str, device: torch.device) -> None:
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    src = _row_norm_targets_path(folder, rank)
+    if not os.path.isfile(src):
+        return
+    payload = torch.load(src, map_location="cpu", weights_only=True)
+    for part, saved in zip(model_parts, payload, strict=True):
+        if hasattr(part, "_row_norm_targets") and saved:
+            part._row_norm_targets = {k: v.to(device=device) for k, v in saved.items()}
+
+
+def _load_initial_checkpoint(engine, *, load: str | None, model_parts=None, device: torch.device | None = None) -> None:
     if load is None:
+        folder = getattr(engine.checkpointer, "folder", None)
+        if folder and os.path.isdir(folder):
+            existing_steps = [name for name in os.listdir(folder) if name.startswith("step-")]
+            if existing_steps:
+                raise RuntimeError(
+                    f"Refusing to start a fresh run with --load=None when existing DCP checkpoints "
+                    f"({sorted(existing_steps)[:3]}) already exist under {folder}; pass --load or use a fresh --save dir"
+                )
         engine.load_checkpoint()
         return
     # empty folder: torchtitan loads the step --load names, not the newest step under --save
     with tempfile.TemporaryDirectory() as empty_folder, _checkpointer_folder(engine.checkpointer, empty_folder):
         engine.load_checkpoint()
+    if model_parts is not None and device is not None:
+        _restore_row_norm_targets(model_parts, folder=os.path.dirname(load) if os.path.basename(load).startswith("step-") else load, device=device)
 
 
 @contextmanager

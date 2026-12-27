@@ -16,12 +16,16 @@ limit falls in, or else at the end of the last trained reply before it, dropping
 """
 
 import asyncio
+import hashlib
 import json
 import logging
+import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
 
 from miles.backends.training_utils.data.token_space_media_process import (
@@ -313,6 +317,138 @@ def _through_last_turn(messages: Sequence[dict[str, Any]], *, inline: bool) -> l
     return list(messages[: last + 1])
 
 
+def _canonical_tokcache_row_sha256(
+    messages: Sequence[dict[str, Any]], tools: Any, reasoning_effort: Any
+) -> str:
+    payload = {
+        "messages": messages,
+        "tools": tools,
+        "reasoning_effort": None if reasoning_effort is None else str(reasoning_effort),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _compute_tokenizer_sha256(hf_checkpoint: str | Path, chat_template_path: str | Path | None) -> str | None:
+    ckpt = Path(hf_checkpoint)
+    tok_json = ckpt / "tokenizer.json"
+    if not tok_json.is_file():
+        return None
+    h = hashlib.sha256()
+    h.update(tok_json.read_bytes())
+    tpl = Path(chat_template_path) if chat_template_path else (ckpt / "chat_template.jinja")
+    if tpl.is_file():
+        h.update(b"\x00template\x00")
+        h.update(tpl.read_bytes())
+    return h.hexdigest()
+
+
+def _tokcache_payload_sha256(token_ids: np.ndarray, loss_mask: np.ndarray, response_length: int) -> str:
+    h = hashlib.sha256()
+    h.update(np.ascontiguousarray(token_ids, dtype=np.int32).tobytes())
+    h.update(b"\x00mask\x00")
+    h.update(np.ascontiguousarray(loss_mask, dtype=np.uint8).tobytes())
+    h.update(b"\x00resp\x00")
+    h.update(struct.pack("<q", int(response_length)))
+    return h.hexdigest()
+
+
+class _PretokenizedSidecar:
+    """Verified read-only view over Stage 3 pretokenized ``.tokcache.json`` + ``.tokcache.npz``."""
+
+    def __init__(self, manifest_path: Path, expected_tokenizer_sha256: str | None) -> None:
+        self.manifest_path = manifest_path
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("format_version") != 1:
+            raise ValueError(f"Unsupported tokcache format_version in {manifest_path}")
+        accepted = set(manifest.get("accepted_tokenizer_sha256s") or [])
+        if manifest.get("tokenizer_sha256"):
+            accepted.add(manifest["tokenizer_sha256"])
+        if manifest.get("paired_set_sha256") is not None and expected_tokenizer_sha256 is None:
+            raise ValueError(f"Paired tokcache {manifest_path} requires a verifiable runtime tokenizer_sha256")
+        if expected_tokenizer_sha256 is not None and expected_tokenizer_sha256 not in accepted:
+            raise ValueError(
+                f"Tokcache tokenizer_sha256 mismatch for {manifest_path}: "
+                f"accepted={sorted(accepted)} runtime={expected_tokenizer_sha256}"
+            )
+        npz_path = manifest_path.parent / manifest["npz_file"]
+        if not npz_path.is_file():
+            raise FileNotFoundError(f"Missing tokcache binary payload: {npz_path}")
+        if expected_npz_sha := manifest.get("npz_sha256"):
+            h = hashlib.sha256()
+            with npz_path.open("rb") as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                    h.update(chunk)
+            if h.hexdigest() != expected_npz_sha:
+                raise ValueError(f"Tokcache NPZ sha256 mismatch for {npz_path}")
+        self.manifest = manifest
+        self.rows: dict[str, dict[str, Any]] = manifest["rows"]
+        with np.load(npz_path, allow_pickle=False) as data:
+            token_ids = data["token_ids"]
+            loss_mask = data["loss_mask"]
+            offsets = data["offsets"]
+            response_lengths = data["response_lengths"]
+            if (
+                token_ids.dtype != np.int32
+                or loss_mask.dtype != np.uint8
+                or offsets.dtype != np.int64
+                or response_lengths.dtype != np.int32
+            ):
+                raise ValueError(
+                    f"Tokcache dtype mismatch in {npz_path}: "
+                    f"({token_ids.dtype}, {loss_mask.dtype}, {offsets.dtype}, {response_lengths.dtype})"
+                )
+            if token_ids.ndim != 1 or loss_mask.ndim != 1 or token_ids.shape != loss_mask.shape:
+                raise ValueError(f"Tokcache token/mask shape mismatch in {npz_path}")
+            if offsets.ndim != 1 or len(offsets) != len(response_lengths) + 1:
+                raise ValueError(f"Tokcache offsets length mismatch in {npz_path}")
+            if int(offsets[0]) != 0 or int(offsets[-1]) != len(token_ids) or np.any(np.diff(offsets) < 0):
+                raise ValueError(f"Tokcache non-monotone or out-of-bounds offsets in {npz_path}")
+            if loss_mask.size > 0 and int(loss_mask.max()) > 1:
+                raise ValueError(f"Tokcache loss_mask contains non-binary values in {npz_path}")
+            self.token_ids = token_ids
+            self.loss_mask = loss_mask
+            self.offsets = offsets
+            self.response_lengths = response_lengths
+
+    def lookup(
+        self,
+        *,
+        row_id: str,
+        messages: Sequence[dict[str, Any]],
+        tools: Any,
+        reasoning_effort: Any,
+        paired_set_sha256: str | None = None,
+    ) -> tuple[list[int], list[int], int] | None:
+        if paired_set_sha256 is not None and self.manifest.get("paired_set_sha256") != paired_set_sha256:
+            return None
+        entry = self.rows.get(row_id)
+        if entry is None:
+            return None
+        row_sha = _canonical_tokcache_row_sha256(messages, tools, reasoning_effort)
+        if entry.get("row_sha256") != row_sha:
+            return None
+        idx = int(entry["index"])
+        if idx < 0 or idx >= len(self.response_lengths):
+            return None
+        start = int(self.offsets[idx])
+        end = int(self.offsets[idx + 1])
+        t_slice = self.token_ids[start:end]
+        m_slice = self.loss_mask[start:end]
+        resp_len = int(self.response_lengths[idx])
+        if len(t_slice) != int(entry["total_tokens"]) or resp_len != int(entry["response_length"]):
+            return None
+        if resp_len < 1 or resp_len > len(t_slice):
+            return None
+        if expected_payload_sha := entry.get("payload_sha256"):
+            if _tokcache_payload_sha256(t_slice, m_slice, resp_len) != expected_payload_sha:
+                return None
+        trained_from = len(m_slice) - resp_len
+        if np.any(m_slice[:trained_from] != 0):
+            return None
+        return t_slice.tolist(), m_slice.tolist(), resp_len
+
+
 class MultimodalSftRollout(BaseRolloutFn):
     """``--rollout-function-path`` for an SFT run on recorded episodes; async, as the processor is."""
 
@@ -334,10 +470,54 @@ class MultimodalSftRollout(BaseRolloutFn):
         )
         # Built at the first episode with media, so a text run never loads the processor.
         self.expander: MediaExpander | None = None
+        self._tokenizer_sha256 = _compute_tokenizer_sha256(args.hf_checkpoint, args.chat_template_path)
+        self._sidecars: dict[Path, _PretokenizedSidecar | None] = {}
+        self._prompt_data_dir = Path(args.prompt_data).resolve().parent if getattr(args, "prompt_data", None) else None
+        self._default_sidecar_path = (
+            Path(args.prompt_data).resolve().with_suffix(".tokcache.json")
+            if getattr(args, "prompt_data", None)
+            else None
+        )
+        self._tokcache_hits = 0
+        self._tokcache_misses = 0
+
+    def _get_sidecar(self, metadata: Mapping[str, Any]) -> _PretokenizedSidecar | None:
+        raw_manifest = metadata.get("tokcache_manifest")
+        candidates: list[Path] = []
+        if raw_manifest:
+            p = Path(str(raw_manifest))
+            if p.is_absolute():
+                candidates.append(p.resolve())
+            elif self._prompt_data_dir is not None:
+                candidates.append((self._prompt_data_dir / p).resolve())
+            if self._prompt_data_dir is not None:
+                candidates.append((self._prompt_data_dir / p.name).resolve())
+        if self._default_sidecar_path is not None:
+            candidates.append(self._default_sidecar_path)
+        for path in candidates:
+            if path in self._sidecars:
+                sc = self._sidecars[path]
+                if sc is not None:
+                    return sc
+                continue
+            if not path.is_file():
+                self._sidecars[path] = None
+                continue
+            try:
+                sc = _PretokenizedSidecar(path, self._tokenizer_sha256)
+                self._sidecars[path] = sc
+                logger.info("multimodal SFT: loaded verified tokcache sidecar %s (%d rows)", path.name, len(sc.rows))
+                return sc
+            except Exception as exc:
+                logger.warning("multimodal SFT: ignoring tokcache %s (%s); falling back to runtime TITO", path, exc)
+                self._sidecars[path] = None
+        return None
 
     async def __call__(self, input: RolloutFnInput) -> RolloutFnTrainOutput:
         assert not input.evaluation, "an SFT run on recorded episodes has no evaluation"
         groups = self.data_source.get_samples(self.args.rollout_batch_size)
+        hits_before = self._tokcache_hits
+        misses_before = self._tokcache_misses
         for group in groups:
             for sample in group:
                 await self._fill(sample)
@@ -345,17 +525,36 @@ class MultimodalSftRollout(BaseRolloutFn):
             sample = groups[0][0]
             media_counts = {kind: len(refs) for kind, refs in (sample.multimodal_inputs or {}).items()}
             logger.info(
-                "multimodal SFT: %d episodes; first has %d tokens, %d trained, media_counts=%s",
+                "multimodal SFT: %d episodes; first has %d tokens, %d trained, media_counts=%s, tokcache_hits=%d/%d",
                 len(groups),
                 len(sample.tokens),
                 sum(sample.loss_mask),
                 media_counts,
+                self._tokcache_hits - hits_before,
+                (self._tokcache_hits - hits_before) + (self._tokcache_misses - misses_before),
             )
         return RolloutFnTrainOutput(samples=groups)
 
     async def _fill(self, sample: Sample) -> None:
-        messages = _through_last_turn(sample.prompt, inline=self.args.inline_media)
         metadata = sample.metadata or {}
+        if metadata.get("is_padding_row") is True:
+            # Zero-supervision rank-participation row for exact partial final batches (e.g. 418 = 52*8 + 2).
+            pad_id = self.tito.tokenizer.eos_token_id
+            if pad_id is None:
+                pad_id = 0
+            sample.tokens = [int(pad_id), int(pad_id)]
+            sample.response_length = 1
+            sample.loss_mask = [0]
+            sample.multimodal_inputs = None
+            sample.reward = 0
+            sample.train_metadata = {
+                **(sample.train_metadata or {}),
+                "sample_weight": 0.0,
+                "is_padding_row": True,
+            }
+            return
+
+        messages = _through_last_turn(sample.prompt, inline=self.args.inline_media)
         req_payload: dict[str, Any] = {"tools": metadata.get("tools")}
         if (row_effort := metadata.get("reasoning_effort")) is not None:
             configured_effort = (self.args.apply_chat_template_kwargs or {}).get("reasoning_effort")
@@ -365,27 +564,63 @@ class MultimodalSftRollout(BaseRolloutFn):
                     f"--apply-chat-template-kwargs reasoning_effort={configured_effort!r}"
                 )
             req_payload["chat_template_kwargs"] = {"reasoning_effort": row_effort}
-        # Resolved as the session server resolves a new trajectory's first request.
-        request = self.tito.resolve_request_args(req_payload, turn_args=None)
-        tokens, mask = render_episode(self.tito, messages, template_args=extract_template_args(request))
+
         # The data source already wrote each row's media to shared paths, or under --inline-media to data URLs.
         media = collect_media_refs(messages, None, inline=self.args.inline_media)
         media_ends: dict[str, list[int]] = {}
-        if media:
-            tokens, mask, media_ends = await _expand_media(self._expander_for(media), tokens, mask, media)
-        max_seq_len = lower_limit(self.args.max_seq_len, sample.max_seq_len)
-        if max_seq_len is not None:
-            if len(tokens) > max_seq_len:
+
+        cached = None
+        row_id = metadata.get("tokcache_row_id")
+        if row_id is not None and not self.args.inline_media:
+            sidecar = self._get_sidecar(metadata)
+            if sidecar is not None:
+                cached = sidecar.lookup(
+                    row_id=str(row_id),
+                    messages=sample.prompt,
+                    tools=metadata.get("tools"),
+                    reasoning_effort=row_effort,
+                    paired_set_sha256=metadata.get("paired_set_sha256"),
+                )
+
+        if cached is not None:
+            tokens, mask, cached_resp_len = cached
+            self._tokcache_hits += 1
+            max_seq_len = lower_limit(self.args.max_seq_len, sample.max_seq_len)
+            if max_seq_len is not None and len(tokens) > max_seq_len:
                 if metadata.get("paired_set_sha256") is not None:
                     raise ValueError(
                         f"Paired SFT episode length {len(tokens)} exceeds --max-seq-len {max_seq_len}; "
                         "refusing to truncate a frozen paired export"
                     )
-                sample.status = Sample.Status.TRUNCATED
-            tokens, mask, media = _cut_to_length(tokens, mask, media, media_ends, max_seq_len)
-        trained_from = mask.index(1) if 1 in mask else len(mask) - 1
+                # Fall back to runtime expansion when truncation requires exact per-media boundaries.
+                cached = None
+                self._tokcache_hits -= 1
+
+        if cached is None:
+            self._tokcache_misses += 1
+            # Resolved as the session server resolves a new trajectory's first request.
+            request = self.tito.resolve_request_args(req_payload, turn_args=None)
+            tokens, mask = render_episode(self.tito, messages, template_args=extract_template_args(request))
+            if media:
+                tokens, mask, media_ends = await _expand_media(self._expander_for(media), tokens, mask, media)
+            max_seq_len = lower_limit(self.args.max_seq_len, sample.max_seq_len)
+            if max_seq_len is not None:
+                if len(tokens) > max_seq_len:
+                    if metadata.get("paired_set_sha256") is not None:
+                        raise ValueError(
+                            f"Paired SFT episode length {len(tokens)} exceeds --max-seq-len {max_seq_len}; "
+                            "refusing to truncate a frozen paired export"
+                        )
+                    sample.status = Sample.Status.TRUNCATED
+                tokens, mask, media = _cut_to_length(tokens, mask, media, media_ends, max_seq_len)
+            trained_from = mask.index(1) if 1 in mask else len(mask) - 1
+            response_length = len(tokens) - trained_from
+        else:
+            response_length = cached_resp_len
+            trained_from = len(tokens) - response_length
+
         sample.tokens = tokens
-        sample.response_length = len(tokens) - trained_from
+        sample.response_length = response_length
         sample.loss_mask = mask[trained_from:]
         sample.multimodal_inputs = media
         sample.reward = 0

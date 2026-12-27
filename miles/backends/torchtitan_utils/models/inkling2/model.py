@@ -1,7 +1,12 @@
+import contextlib
+import os
 import re
+import weakref
+from collections import deque
 from dataclasses import dataclass
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, OffloadPolicy, fully_shard
 from torch.distributed.tensor import DTensor
@@ -28,6 +33,251 @@ from miles.backends.torchtitan_utils.models.inkling2.layers import (
 from miles.backends.torchtitan_utils.models.inkling2.state_dict_adapter import Inkling2StateDictAdapter
 
 _LOOP_MODULES = ("attn", "k", "v", "mlp")
+_MOE_CHUNK_TOKENS = 32768
+_MOE_CHUNK_TOKENS_ULTRA_LONG = 16384  # Cap MoE chunk size above 262k tokens to preserve >15 GiB HBM headroom at 348k
+_ULTRA_LONG_MIN_TOKENS = 262145
+_CPU_OFFLOAD_MIN_TOKENS = 163840
+_KEEP_SHARED_ON_GPU_MAX_TOKENS = 196608
+_FLAT_LOCAL_MAX_TOKENS = 131072
+_FLAT_GLOBAL_MAX_TOKENS = 262144
+_OFFLOAD_PINNED_CHUNK_BYTES = 256 * 1024 * 1024  # Exact 256 MiB chunks avoid CachingHostAllocator 2x power-of-2 bloat
+_OFFLOAD_TAIL_BUCKET_BYTES = 16 * 1024 * 1024  # Capacity-bucket tail slabs in 16 MiB steps for cross-length reuse
+_OFFLOAD_FREELIST_MAX_BYTES = 128 * 1024 * 1024 * 1024  # Hard cap per rank (128 GiB) on recycled pinned buffers
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    return int(raw) if raw is not None and raw.strip() else default
+
+
+def _checkpoint_policy() -> str:
+    return os.environ.get("INKLING2_CHECKPOINT_POLICY", "hybrid").strip().lower()
+
+
+class _OffloadedActivation:
+    """One pinned host copy (chunked into <=256 MiB capacity-bucketed slabs) of a checkpoint-saved CUDA activation."""
+
+    __slots__ = (
+        "chunks",
+        "valid_elems",
+        "shape",
+        "dtype",
+        "device",
+        "d2h_ready",
+        "last_h2d_done",
+        "_recycle_state",
+        "__weakref__",
+    )
+
+    def __init__(
+        self,
+        chunks: list[torch.Tensor],
+        valid_elems: list[int],
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        device: torch.device,
+        d2h_ready: torch.cuda.Event,
+    ):
+        self.chunks = chunks
+        self.valid_elems = valid_elems
+        self.shape = shape
+        self.dtype = dtype
+        self.device = device
+        self.d2h_ready = d2h_ready
+        self.last_h2d_done: torch.cuda.Event | None = None
+        self._recycle_state: list[torch.cuda.Event] = [d2h_ready]
+
+
+class _AsyncActivationOffloadPool:
+    """Per-forward async pinned CPU offload with FSDP2-safe data_ptr() deduplication and <=256 MiB chunking.
+
+    Key subtlety with FSDP2: ``FSDPParamGroup.pre_forward`` wraps block inputs with a new Python tensor
+    object (``RegisterPostBackwardFunction``) on every layer entry, changing ``id(tensor)`` while keeping
+    the exact same ``data_ptr()``. We track live original tensors via ``weakref`` keyed by ``data_ptr()``
+    so shared ``blocks``/``bank`` tensors are never redundantly offloaded and freed GPU addresses never
+    falsely collide.
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        freelist: dict[tuple[int, torch.dtype], deque[tuple[torch.Tensor, torch.cuda.Event | None]]],
+        freelist_bytes_box: list[int],
+        streams: tuple[torch.cuda.Stream, torch.cuda.Stream],
+        *,
+        keep_shared_on_gpu: bool = True,
+    ):
+        self.device = device
+        self.freelist = freelist
+        self.freelist_bytes_box = freelist_bytes_box
+        self.d2h_stream, self.h2d_stream = streams
+        self.keep_shared_on_gpu = keep_shared_on_gpu
+        # data_ptr -> (weakref(orig_tensor), version, storage_offset, shape, stride, dtype) for live blocks/bank
+        self._shared_refs: dict[
+            int, tuple[weakref.ref, int, int, tuple[int, ...], tuple[int, ...], torch.dtype]
+        ] = {}
+        # data_ptr -> _OffloadedActivation for shared tensors (only used when keep_shared_on_gpu=False)
+        self._shared_offloaded: dict[int, _OffloadedActivation] = {}
+
+    def mark_shared(self, *tensors: torch.Tensor) -> None:
+        for t in tensors:
+            if not t.is_cuda:
+                continue
+            ptr = t.data_ptr()
+            prev = self._shared_refs.get(ptr)
+            if (
+                prev is None
+                or prev[0]() is not t
+                or prev[1] != t._version
+                or prev[2] != t.storage_offset()
+                or prev[3] != tuple(t.shape)
+                or prev[4] != tuple(t.stride())
+                or prev[5] != t.dtype
+            ):
+                # Evict any offloaded entry from an earlier tensor whose GPU address was freed and reused.
+                self._shared_offloaded.pop(ptr, None)
+            self._shared_refs[ptr] = (
+                weakref.ref(t),
+                t._version,
+                t.storage_offset(),
+                tuple(t.shape),
+                tuple(t.stride()),
+                t.dtype,
+            )
+
+    def _is_live_shared(self, tensor: torch.Tensor) -> bool:
+        info = self._shared_refs.get(tensor.data_ptr())
+        if info is None:
+            return False
+        ref, ver, offset, shape, stride, dtype = info
+        orig = ref()
+        return (
+            orig is not None
+            and orig._version == ver
+            and tensor._version == ver
+            and tensor.storage_offset() == offset
+            and tuple(tensor.shape) == shape
+            and tuple(tensor.stride()) == stride
+            and tensor.dtype == dtype
+        )
+
+    @staticmethod
+    def _bucket_elems(numel: int, element_size: int) -> int:
+        # Round up tail slab capacity to 16 MiB multiples (capped at 256 MiB) so different sequence lengths
+        # reuse the same pinned tail slabs instead of fragmenting the freelist per exact length.
+        raw_bytes = numel * element_size
+        if raw_bytes >= _OFFLOAD_PINNED_CHUNK_BYTES:
+            cap_bytes = _OFFLOAD_PINNED_CHUNK_BYTES
+        else:
+            cap_bytes = ((raw_bytes + _OFFLOAD_TAIL_BUCKET_BYTES - 1) // _OFFLOAD_TAIL_BUCKET_BYTES) * _OFFLOAD_TAIL_BUCKET_BYTES
+            cap_bytes = min(cap_bytes, _OFFLOAD_PINNED_CHUNK_BYTES)
+        return max(numel, cap_bytes // element_size)
+
+    def _acquire_chunk(self, numel: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.cuda.Event | None]:
+        elem_size = torch.empty((), dtype=dtype).element_size()
+        cap_elems = self._bucket_elems(numel, elem_size)
+        key = (cap_elems, dtype)
+        bucket = self.freelist.get(key)
+        if bucket:
+            buf, ev = bucket.popleft()
+            self.freelist_bytes_box[0] = max(0, self.freelist_bytes_box[0] - buf.numel() * elem_size)
+            return buf, ev
+        try:
+            return torch.empty((cap_elems,), dtype=dtype, pin_memory=True), None
+        except RuntimeError:
+            return torch.empty((cap_elems,), dtype=dtype, pin_memory=False), None
+
+    def _register_recycle(self, entry: _OffloadedActivation) -> None:
+        freelist = self.freelist
+        bytes_box = self.freelist_bytes_box
+        chunks = entry.chunks
+
+        def _recycle(state_ref):
+            ev = state_ref[0]
+            for buf in chunks:
+                b = buf.numel() * buf.element_size()
+                if bytes_box[0] + b > _OFFLOAD_FREELIST_MAX_BYTES:
+                    break
+                freelist.setdefault((buf.numel(), buf.dtype), deque()).append((buf, ev))
+                bytes_box[0] += b
+
+        weakref.finalize(entry, _recycle, entry._recycle_state)
+
+    def saved_tensors_hooks(self, local_dedup: dict[int, _OffloadedActivation] | None = None):
+        return torch.autograd.graph.saved_tensors_hooks(
+            lambda t: self.pack(t, local_dedup=local_dedup),
+            self.unpack,
+        )
+
+    def pack(self, tensor: torch.Tensor, *, local_dedup: dict[int, _OffloadedActivation] | None = None):
+        if not tensor.is_cuda or tensor.numel() < 1024:
+            return (None, tensor.detach())
+
+        ptr = tensor.data_ptr()
+        is_shared = self._is_live_shared(tensor)
+        if is_shared and self.keep_shared_on_gpu:
+            return (None, tensor.detach())
+        if is_shared and ptr in self._shared_offloaded:
+            return (tensor.device, self._shared_offloaded[ptr])
+        if local_dedup is not None and ptr in local_dedup:
+            return (tensor.device, local_dedup[ptr])
+
+        src = tensor.detach()
+        if not src.is_contiguous():
+            src = src.contiguous()
+        flat = src.view(-1)
+        chunk_elems = max(1, _OFFLOAD_PINNED_CHUNK_BYTES // flat.element_size())
+        slices = flat.split(chunk_elems)
+
+        producer = torch.cuda.current_stream(self.device)
+        self.d2h_stream.wait_stream(producer)
+        host_chunks: list[torch.Tensor] = []
+        valid_elems: list[int] = []
+        for s in slices:
+            n = s.numel()
+            buf, prev_event = self._acquire_chunk(n, s.dtype)
+            if prev_event is not None:
+                self.d2h_stream.wait_event(prev_event)
+            with torch.cuda.stream(self.d2h_stream):
+                buf[:n].copy_(s, non_blocking=True)
+            host_chunks.append(buf)
+            valid_elems.append(n)
+        with torch.cuda.stream(self.d2h_stream):
+            src.record_stream(self.d2h_stream)
+            d2h_ready = self.d2h_stream.record_event()
+
+        entry = _OffloadedActivation(host_chunks, valid_elems, tuple(src.shape), src.dtype, tensor.device, d2h_ready)
+        self._register_recycle(entry)
+        if is_shared:
+            self._shared_offloaded[ptr] = entry
+        elif local_dedup is not None:
+            local_dedup[ptr] = entry
+        return (tensor.device, entry)
+
+    def unpack(self, packed):
+        device, payload = packed
+        if device is None:
+            return payload
+        entry: _OffloadedActivation = payload
+        with torch.cuda.stream(self.h2d_stream):
+            self.h2d_stream.wait_event(entry.d2h_ready)
+            if len(entry.chunks) == 1:
+                n = entry.valid_elems[0]
+                restored = entry.chunks[0][:n].to(device, non_blocking=True).view(entry.shape)
+            else:
+                flat_out = torch.empty(entry.shape, dtype=entry.dtype, device=device).view(-1)
+                offset = 0
+                for buf, n in zip(entry.chunks, entry.valid_elems, strict=True):
+                    flat_out[offset : offset + n].copy_(buf[:n], non_blocking=True)
+                    offset += n
+                restored = flat_out.view(entry.shape)
+            h2d_done = self.h2d_stream.record_event()
+        entry.last_h2d_done = h2d_done
+        entry._recycle_state[0] = h2d_done
+        consumer = torch.cuda.current_stream(device)
+        consumer.wait_event(h2d_done)
+        restored.record_stream(consumer)
+        return restored
 _ROW_NORM_PARAM = re.compile(
     r"(?:^tok_embeddings\.weight|^lm_head\.weight"
     r"|attn\.(?:wq_du|wk_dv|wv_dv|wr_du|gate_attn|attn_sink_proj|wo_ud)\.weight"
@@ -226,6 +476,23 @@ class Fp32OutLinear(Module):
         return _Fp32OutMatmul.apply(x.reshape(-1, x.shape[-1]), self.weight.to(x.dtype)).view(*x.shape[:-1], -1)
 
 
+class _ChainOrder(torch.autograd.Function):
+    """Zero-cost autograd barrier enforcing strict reverse-sequential backward order across MoE chunks.
+
+    Without this, ``torch.cat(outs)`` makes all chunked MoE checkpoint backward nodes ready
+    simultaneously, allowing different EP ranks to execute ``all_to_all`` collectives for different
+    chunks out of order.
+    """
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, prev_anchor: torch.Tensor) -> torch.Tensor:
+        return x
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        return grad_out, torch.zeros((1,), device=grad_out.device, dtype=grad_out.dtype)
+
+
 class Inkling2Block(Module):
     @dataclass(kw_only=True, slots=True)
     class Config(Module.Config):
@@ -273,13 +540,13 @@ class Inkling2Block(Module):
             return [block_attn_res(blocks, partial, query)]
         return [block_attn_res(blocks, partial, query[i]) for i in range(3)]
 
-    def forward(
+    def _run_attn_subblock(
         self,
         blocks: list[torch.Tensor],
         partial: torch.Tensor,
         docs: PackedDocs,
         messages: tuple[LoopQueries, list[torch.Tensor], int] | None = None,
-    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+    ) -> torch.Tensor:
         streams = self._attention_inputs(blocks, partial)
         if messages is not None:
             loop_queries, bank, core_index = messages
@@ -298,8 +565,34 @@ class Inkling2Block(Module):
             q_in = self.q_input_norm(streams[0])
             k_in = self.k_input_norm(streams[1])
             v_in = self.v_input_norm(streams[2])
-        attention = self.attn_sconv(self.attn(q_in, k_in, v_in, docs), docs.positions)
+        return self.attn_sconv(self.attn(q_in, k_in, v_in, docs), docs.positions)
 
+    def _run_feed_forward(self, mlp_normed: torch.Tensor, moe_chunks: int) -> torch.Tensor:
+        if moe_chunks <= 1:
+            return self.feed_forward(mlp_normed)
+        chunks = torch.tensor_split(mlp_normed, moe_chunks, dim=0)
+        if torch.is_grad_enabled():
+            outs: list[torch.Tensor] = []
+            prev_anchor: torch.Tensor | None = None
+            for chunk in chunks:
+                if prev_anchor is not None:
+                    chunk = _ChainOrder.apply(chunk, prev_anchor)
+                out = checkpoint(self.feed_forward, chunk, use_reentrant=False)
+                outs.append(out)
+                prev_anchor = out[:1, :1].reshape(1)
+        else:
+            outs = [self.feed_forward(chunk) for chunk in chunks]
+        return torch.cat(outs, dim=0)
+
+    def _run_mlp_and_residual(
+        self,
+        blocks: list[torch.Tensor],
+        partial: torch.Tensor,
+        attention: torch.Tensor,
+        docs: PackedDocs,
+        messages: tuple[LoopQueries, list[torch.Tensor], int] | None,
+        moe_chunks: int,
+    ) -> torch.Tensor:
         if self.is_block_boundary:
             mlp_input = block_attn_res([*blocks, partial], attention, self.mlp_query())
         else:
@@ -307,11 +600,82 @@ class Inkling2Block(Module):
         if messages is not None:
             loop_queries, bank, core_index = messages
             mlp_input = self.controllers["mlp"](mlp_input, loop_queries(bank, core_index, "mlp"))
-        mlp = self.mlp_sconv(self.feed_forward(self.mlp_norm(mlp_input)), docs.positions)
+        mlp = self.mlp_sconv(self._run_feed_forward(self.mlp_norm(mlp_input), moe_chunks), docs.positions)
 
         if self.is_block_boundary:
-            return [*blocks, partial], (attention.float() + mlp.float()).to(partial.dtype)
-        return blocks, (partial.float() + attention.float() + mlp.float()).to(partial.dtype)
+            return (attention.float() + mlp.float()).to(partial.dtype)
+        return (partial.float() + attention.float() + mlp.float()).to(partial.dtype)
+
+    def forward(
+        self,
+        blocks: list[torch.Tensor],
+        partial: torch.Tensor,
+        docs: PackedDocs,
+        messages: tuple[LoopQueries, list[torch.Tensor], int] | None = None,
+        *,
+        split_attn_checkpoint: bool = False,
+        flat_sibling_checkpoint: bool = False,
+        moe_chunks: int = 1,
+        offload_pool: _AsyncActivationOffloadPool | None = None,
+        return_partial_only: bool = False,
+    ) -> tuple[list[torch.Tensor], torch.Tensor] | torch.Tensor:
+        if flat_sibling_checkpoint and torch.is_grad_enabled():
+            count = len(blocks)
+            loop_queries = None if messages is None else messages[0]
+            bank = [] if messages is None else messages[1]
+            core_index = 0 if messages is None else messages[2]
+
+            def run_attn(partial_, *tensors):
+                blocks_ = list(tensors[:count])
+                messages_ = None if loop_queries is None else (loop_queries, list(tensors[count:]), core_index)
+                return self._run_attn_subblock(blocks_, partial_, docs, messages_)
+
+            def run_mlp(partial_, attention_, *tensors):
+                blocks_ = list(tensors[:count])
+                messages_ = None if loop_queries is None else (loop_queries, list(tensors[count:]), core_index)
+                return self._run_mlp_and_residual(blocks_, partial_, attention_, docs, messages_, moe_chunks)
+
+            # Deduplicate `partial` between the two sibling checkpoints of this layer without retaining
+            # stale data_ptr entries across later layers.
+            local_dedup: dict[int, _OffloadedActivation] | None = {} if offload_pool is not None else None
+            ctx = (
+                offload_pool.saved_tensors_hooks(local_dedup=local_dedup)
+                if offload_pool is not None
+                else contextlib.nullcontext()
+            )
+            with ctx:
+                attention = checkpoint(run_attn, partial, *blocks, *bank, use_reentrant=False)
+            ctx2 = (
+                offload_pool.saved_tensors_hooks(local_dedup=local_dedup)
+                if offload_pool is not None
+                else contextlib.nullcontext()
+            )
+            with ctx2:
+                new_partial = checkpoint(run_mlp, partial, attention, *blocks, *bank, use_reentrant=False)
+        else:
+            if split_attn_checkpoint and torch.is_grad_enabled():
+                count = len(blocks)
+                # Extract scalar/module refs without capturing messages[1] (the GPU bank tensors).
+                loop_queries = None if messages is None else messages[0]
+                bank = [] if messages is None else messages[1]
+                core_index = 0 if messages is None else messages[2]
+
+                def run_attn(partial_, *tensors):
+                    blocks_ = list(tensors[:count])
+                    messages_ = None if loop_queries is None else (loop_queries, list(tensors[count:]), core_index)
+                    return self._run_attn_subblock(blocks_, partial_, docs, messages_)
+
+                attention = checkpoint(run_attn, partial, *blocks, *bank, use_reentrant=False)
+            else:
+                attention = self._run_attn_subblock(blocks, partial, docs, messages)
+
+            new_partial = self._run_mlp_and_residual(blocks, partial, attention, docs, messages, moe_chunks)
+
+        if return_partial_only:
+            return new_partial
+        if self.is_block_boundary:
+            return [*blocks, partial], new_partial
+        return blocks, new_partial
 
 
 class Inkling2Model(Decoder):
@@ -355,6 +719,11 @@ class Inkling2Model(Decoder):
         self.log_scaling_alpha = config.log_scaling_alpha
         self.activation_checkpoint = config.activation_checkpoint
         self._row_norm_targets: dict[str, torch.Tensor] = {}
+        self._offload_freelist: dict[
+            tuple[int, torch.dtype], deque[tuple[torch.Tensor, torch.cuda.Event | None]]
+        ] = {}
+        self._offload_freelist_bytes: list[int] = [0]
+        self._offload_streams: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
 
     def _parallelize(self, parallelism_context: ParallelismContext) -> None:
         for module in self.modules():
@@ -418,20 +787,101 @@ class Inkling2Model(Decoder):
                 continue
             local.mul_((targets[name] / norms.clamp(min=1e-12)).to(local.dtype))
 
-    def _run_layer(self, layer, blocks, partial, docs, messages=None):
+    def _make_offload_pool(self, device: torch.device, *, keep_shared_on_gpu: bool) -> _AsyncActivationOffloadPool:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        streams = self._offload_streams.get(dev_idx)
+        if streams is None:
+            streams = (torch.cuda.Stream(device=device), torch.cuda.Stream(device=device))
+            self._offload_streams[dev_idx] = streams
+        return _AsyncActivationOffloadPool(
+            device,
+            self._offload_freelist,
+            self._offload_freelist_bytes,
+            streams,
+            keep_shared_on_gpu=keep_shared_on_gpu,
+        )
+
+    def _use_flat_checkpoint(self, layer, seq_len: int) -> bool:
+        policy = _checkpoint_policy()
+        if policy == "nested":
+            return False
+        if policy == "flat":
+            return True
+        # Default "hybrid" policy: all 48 visits flat up to 131k; 131k-262k keeps the 8 expensive
+        # global attention visits flat (2x fwd instead of 3x) while local layers stay nested;
+        # above 262k (e.g. 348k), global layers also switch to nested so peak HBM stays comfortably
+        # below 178 GiB without allocator retries.
+        if not layer.is_local:
+            return seq_len <= _env_int("INKLING2_FLAT_GLOBAL_MAX_TOKENS", _FLAT_GLOBAL_MAX_TOKENS)
+        return seq_len <= _env_int("INKLING2_FLAT_LOCAL_MAX_TOKENS", _FLAT_LOCAL_MAX_TOKENS)
+
+    def _run_layer(
+        self,
+        layer,
+        blocks,
+        partial,
+        docs,
+        messages=None,
+        *,
+        seq_len: int,
+        moe_chunks: int = 1,
+        offload_pool: _AsyncActivationOffloadPool | None = None,
+    ):
+        if offload_pool is not None:
+            if blocks:
+                offload_pool.mark_shared(*blocks)
+            if messages is not None:
+                offload_pool.mark_shared(*messages[1])
+            if layer.is_block_boundary:
+                offload_pool.mark_shared(partial)
+
+        next_blocks = [*blocks, partial] if layer.is_block_boundary else blocks
+
         if not (self.activation_checkpoint and torch.is_grad_enabled()):
-            return layer(blocks, partial, docs, messages)
+            new_partial = layer(blocks, partial, docs, messages, moe_chunks=moe_chunks, return_partial_only=True)
+            return next_blocks, new_partial
+
+        if self._use_flat_checkpoint(layer, seq_len):
+            # Invoke the FSDP-wrapped block directly so FSDP2 pre/post hooks run normally and only
+            # return new_partial (avoiding the FSDP2 view-tensor warning from returning input blocks).
+            new_partial = layer(
+                blocks,
+                partial,
+                docs,
+                messages,
+                flat_sibling_checkpoint=True,
+                moe_chunks=moe_chunks,
+                offload_pool=offload_pool,
+                return_partial_only=True,
+            )
+            return next_blocks, new_partial
+
         count = len(blocks)
-        bank = messages[1] if messages is not None else []
+        # Do not capture `messages` directly in the checkpoint closure: messages[1] holds the original
+        # GPU bank tensors, which would prevent saved_tensors_hooks CPU offload from freeing them.
+        loop_queries = None if messages is None else messages[0]
+        bank = [] if messages is None else messages[1]
+        core_index = 0 if messages is None else messages[2]
 
         def run(partial_, *tensors):
             blocks_ = list(tensors[:count])
-            messages_ = None if messages is None else (messages[0], list(tensors[count:]), messages[2])
-            new_blocks, new_partial = layer(blocks_, partial_, docs, messages_)
-            return (new_partial, *new_blocks[count:])
+            messages_ = None if loop_queries is None else (loop_queries, list(tensors[count:]), core_index)
+            # Inside backward recompute, split attention checkpoint so attention's rel_HTE/FlexAttention
+            # activations never coexist in GPU HBM with MoE recompute/backward.
+            return layer(
+                blocks_,
+                partial_,
+                docs,
+                messages_,
+                split_attn_checkpoint=True,
+                moe_chunks=moe_chunks,
+                return_partial_only=True,
+            )
 
-        new_partial, *appended = checkpoint(run, partial, *blocks, *bank, use_reentrant=False)
-        return [*blocks, *appended], new_partial
+        offload_ctx = offload_pool.saved_tensors_hooks() if offload_pool is not None else contextlib.nullcontext()
+        with offload_ctx:
+            new_partial = checkpoint(run, partial, *blocks, *bank, use_reentrant=False)
+        return next_blocks, new_partial
 
     def attach_frozen_vision_tower(
         self, vision_tower: nn.Module, *, image_placeholder_token_id: int | None = None
@@ -601,13 +1051,39 @@ class Inkling2Model(Decoder):
     ) -> torch.Tensor:
         assert positions is not None and positions.ndim == 1, "Inkling2 trains on one packed sequence"
         docs = PackedDocs.build(positions, n_floor=self.log_scaling_n_floor, alpha=self.log_scaling_alpha)
+        seq_len = int(tokens.shape[0])
+        max_seq_len = seq_len
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            len_t = torch.tensor([seq_len], dtype=torch.int64, device=tokens.device)
+            dist.all_reduce(len_t, op=dist.ReduceOp.MAX)
+            max_seq_len = int(len_t.item())
+        moe_chunk_tokens = _env_int("INKLING2_MOE_CHUNK_TOKENS", _MOE_CHUNK_TOKENS)
+        if max_seq_len >= _ULTRA_LONG_MIN_TOKENS:
+            moe_chunk_tokens = min(
+                moe_chunk_tokens, _env_int("INKLING2_MOE_CHUNK_TOKENS_ULTRA_LONG", _MOE_CHUNK_TOKENS_ULTRA_LONG)
+            )
+        moe_chunks = max(1, (max_seq_len + moe_chunk_tokens - 1) // moe_chunk_tokens)
+        if moe_chunks > seq_len:
+            raise ValueError(
+                f"Synchronized moe_chunks={moe_chunks} exceeds local seq_len={seq_len} "
+                f"(max_seq_len={max_seq_len}); increase padding or INKLING2_MOE_CHUNK_TOKENS"
+            )
+        offload_min_tokens = _env_int("INKLING2_CPU_OFFLOAD_MIN_TOKENS", _CPU_OFFLOAD_MIN_TOKENS)
+        keep_shared_max_tokens = _env_int("INKLING2_KEEP_SHARED_ON_GPU_MAX_TOKENS", _KEEP_SHARED_ON_GPU_MAX_TOKENS)
+        offload_pool = (
+            self._make_offload_pool(tokens.device, keep_shared_on_gpu=seq_len <= keep_shared_max_tokens)
+            if (tokens.is_cuda and seq_len >= offload_min_tokens)
+            else None
+        )
         partial = self.embed_norm(self.tok_embeddings(tokens))
         if multimodal_train_inputs is not None or self.__dict__.get("vision_tower") is not None:
             partial = self._inject_vision_embeddings(partial, tokens, multimodal_train_inputs or {})
         blocks: list[torch.Tensor] = []
         layers = list(self.layers.values())
         for layer in layers[: self.core.start]:
-            blocks, partial = self._run_layer(layer, blocks, partial, docs)
+            blocks, partial = self._run_layer(
+                layer, blocks, partial, docs, seq_len=max_seq_len, moe_chunks=moe_chunks, offload_pool=offload_pool
+            )
         prelude_blocks, prelude_partial = list(blocks), partial
         for pass_idx in range(self.num_passes):
             bank = None
@@ -616,9 +1092,20 @@ class Inkling2Model(Decoder):
                 blocks, partial = list(prelude_blocks), prelude_partial
             for core_index, layer in enumerate(layers[self.core.start : self.core.stop]):
                 messages = None if bank is None else (self.loop_queries, bank, core_index)
-                blocks, partial = self._run_layer(layer, blocks, partial, docs, messages)
+                blocks, partial = self._run_layer(
+                    layer,
+                    blocks,
+                    partial,
+                    docs,
+                    messages,
+                    seq_len=max_seq_len,
+                    moe_chunks=moe_chunks,
+                    offload_pool=offload_pool,
+                )
         for layer in layers[self.core.stop :]:
-            blocks, partial = self._run_layer(layer, blocks, partial, docs)
+            blocks, partial = self._run_layer(
+                layer, blocks, partial, docs, seq_len=max_seq_len, moe_chunks=moe_chunks, offload_pool=offload_pool
+            )
         hidden = self.norm(block_attn_res(blocks, partial, self.output_query()))
         if self._skip_lm_head or return_hidden:
             return hidden

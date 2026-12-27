@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass
 from functools import cache
 
@@ -10,12 +11,18 @@ from torch.nn.attention.flex_attention import (
     _DEFAULT_SPARSE_BLOCK_SIZE,
     flex_attention,
 )
+from torch.utils.checkpoint import checkpoint
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.activation import BinaryActivationFn
 from torchtitan.models.common.linear import Linear
 
 _RMS_EPS = 1e-6
 _MAX_BMM_ELEMENTS = 2**31 - 1
+_RES_MIX_CHUNK_ROWS = 16384
+_SHORT_CONV_CKPT_MIN_TOKENS = 16384
+_CONTROLLER_CHUNK_ROWS = 16384
+_MERGE_CHUNK_ROWS = 32768
+_FAR_FLASH_MIN_TOKENS = 512  # Blackwell FA4 requires >=2 full 256-token blocks (has_full=True)
 
 
 class Inkling2RMSNorm(Module):
@@ -54,20 +61,48 @@ def block_attn_res(
     """
     sources = [*blocks, partial] if partial is not None else list(blocks)
     # Torch 2.13/2.14 can index the einsum backward's outer product with int32
-    # offsets. Split before stacking so even the strides fit, without mixing tokens.
+    # offsets, and eager fp32 stacking across 5-6 sources at 348k tokens retains
+    # >100 GiB across Q/K/V and loop-bank mixes. Chunk and checkpoint per slice.
     tokens, dim = sources[0].shape
-    if len(sources) > 1 and len(sources) * tokens * dim > _MAX_BMM_ELEMENTS:
-        rows = _MAX_BMM_ELEMENTS // (len(sources) * dim)
-        return torch.cat(
-            [
-                _mix_residuals(
-                    [source[start : start + rows] for source in sources],
-                    query,
-                    None if partial_addend is None else partial_addend[start : start + rows],
+    max_rows_int32 = max(1, _MAX_BMM_ELEMENTS // max(1, len(sources) * dim))
+    needs_grad = torch.is_grad_enabled() and (
+        query.requires_grad
+        or any(s.requires_grad for s in sources)
+        or (partial_addend is not None and partial_addend.requires_grad)
+    )
+    chunk_rows = min(max_rows_int32, _RES_MIX_CHUNK_ROWS) if needs_grad else max_rows_int32
+    if (needs_grad and tokens > chunk_rows) or (len(sources) > 1 and len(sources) * tokens * dim > _MAX_BMM_ELEMENTS):
+        use_ckpt = needs_grad and tokens >= _RES_MIX_CHUNK_ROWS
+
+        def _run_chunk(q: torch.Tensor, has_addend: bool, *tensors: torch.Tensor) -> torch.Tensor:
+            if has_addend:
+                return _mix_residuals(list(tensors[:-1]), q, tensors[-1])
+            return _mix_residuals(list(tensors), q, None)
+
+        has_addend = partial_addend is not None
+        # Single torch.split() per source avoids K independent SliceBackward full-length zero-grad allocations.
+        split_sources = [torch.split(source, chunk_rows, dim=0) for source in sources]
+        split_addend = torch.split(partial_addend, chunk_rows, dim=0) if has_addend else None
+        chunks = []
+        for idx in range(len(split_sources[0])):
+            slice_sources = [src_chunks[idx] for src_chunks in split_sources]
+            if has_addend:
+                assert split_addend is not None
+                slice_args = (*slice_sources, split_addend[idx])
+            else:
+                slice_args = tuple(slice_sources)
+            if use_ckpt:
+                chunks.append(
+                    checkpoint(
+                        lambda q_, *ts, _ha=has_addend: _run_chunk(q_, _ha, *ts),
+                        query,
+                        *slice_args,
+                        use_reentrant=False,
+                    )
                 )
-                for start in range(0, tokens, rows)
-            ]
-        )
+            else:
+                chunks.append(_run_chunk(query, has_addend, *slice_args))
+        return torch.cat(chunks, dim=0)
     return _mix_residuals(sources, query, partial_addend)
 
 
@@ -143,7 +178,7 @@ class ShortConv(Module):
         else:
             nn.init.zeros_(self.weight)
 
-    def forward(
+    def _forward_impl(
         self, x: torch.Tensor, positions: torch.Tensor, dynamic_input: torch.Tensor | None = None
     ) -> torch.Tensor:
         x_f = x.float()
@@ -165,6 +200,24 @@ class ShortConv(Module):
                 kernel = static[:, width - 1 - lag]
             acc = acc + shifted * kernel
         return (acc * self.scale).to(x.dtype)
+
+    def forward(
+        self, x: torch.Tensor, positions: torch.Tensor, dynamic_input: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if torch.is_grad_enabled() and x.shape[0] >= _SHORT_CONV_CKPT_MIN_TOKENS:
+            if dynamic_input is not None:
+                return checkpoint(
+                    lambda x_, di_: self._forward_impl(x_, positions, di_),
+                    x,
+                    dynamic_input,
+                    use_reentrant=False,
+                )
+            return checkpoint(
+                lambda x_: self._forward_impl(x_, positions, None),
+                x,
+                use_reentrant=False,
+            )
+        return self._forward_impl(x, positions, dynamic_input)
 
 
 class QKL2Clip(Module):
@@ -212,12 +265,40 @@ class RelLogitsProj(Module):
         nn.init.zeros_(self.proj)
 
     def forward(self, r_THR: torch.Tensor) -> torch.Tensor:
-        return torch.einsum("thd,de->the", r_THR, self.proj.to(r_THR.dtype))
+        # Emit [H, T, E] directly via batched GEMM so relative_attention needs no [T, H, E] -> [H, T, E] copy.
+        return torch.matmul(r_THR.transpose(0, 1), self.proj.to(r_THR.dtype))
 
 
 @cache
 def _compiled_flex():
-    return torch.compile(flex_attention, dynamic=True)
+    # Fail closed (fullgraph=True) so FlexAttention can never silently fall back to dense eager O(T^2) attention.
+    return torch.compile(flex_attention, dynamic=True, fullgraph=True)
+
+
+def _split_global_attn_enabled() -> bool:
+    return os.environ.get("INKLING2_SPLIT_GLOBAL_ATTN", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _flex_kernel_options(branch: str, *, is_cuda: bool) -> dict | None:
+    if not is_cuda:
+        return None
+    env_key = "INKLING2_FAR_FLEX_BACKEND" if branch == "far" else "INKLING2_NEAR_FLEX_BACKEND"
+    backend = os.environ.get(env_key, "TRITON").strip().upper()
+    if not backend or backend == "AUTO":
+        return None
+    return {"BACKEND": backend}
+
+
+@dataclass
+class FarLayout:
+    """Cached shifted-causal far-attention layout for global attention outside the relative band."""
+
+    single_doc: bool
+    extent: int
+    doc_len: int
+    q_indices: torch.Tensor | None
+    kv_indices: torch.Tensor | None
+    docs: "PackedDocs | None"
 
 
 @dataclass
@@ -228,18 +309,89 @@ class PackedDocs:
     doc_ids: torch.Tensor
     log_scaling_tau: torch.Tensor
     _masks: dict
+    _far_layouts: dict | None = None
 
     @classmethod
     def build(cls, positions: torch.Tensor, *, n_floor: int, alpha: float) -> "PackedDocs":
         doc_ids = torch.cumsum((positions == 0).int(), dim=0) - 1
         tau = 1.0 + alpha * torch.log(torch.clamp((positions + 1).float() / n_floor, min=1.0))
-        return cls(positions=positions, doc_ids=doc_ids, log_scaling_tau=tau, _masks={})
+        return cls(positions=positions, doc_ids=doc_ids, log_scaling_tau=tau, _masks={}, _far_layouts={})
 
-    def block_mask(self, window: int | None):
-        if window not in self._masks:
+    def far_layout(self, extent: int) -> FarLayout:
+        if self._far_layouts is None:
+            self._far_layouts = {}
+        layout = self._far_layouts.get(extent)
+        if layout is not None:
+            return layout
+
+        length = int(self.positions.shape[0])
+        if length <= extent:
+            layout = FarLayout(single_doc=True, extent=extent, doc_len=length, q_indices=None, kv_indices=None, docs=None)
+            self._far_layouts[extent] = layout
+            return layout
+
+        # Detect both unpadded single doc [0..T-1] and single doc + trailing zero-position padding
+        # [0..L-1, 0, ..., 0] (the common case under data_pad_size_multiplier) for zero-copy slices.
+        if int(self.positions[0].item()) == 0:
+            zero_after_0 = torch.nonzero(self.positions[1:] == 0, as_tuple=True)[0]
+            if zero_after_0.numel() == 0:
+                doc_len = length
+                tail_all_pad = True
+            else:
+                doc_len = int(zero_after_0[0].item()) + 1
+                tail_all_pad = bool((self.positions[doc_len:] == 0).all().item())
+            if (
+                tail_all_pad
+                and int(self.positions[doc_len - 1].item()) == doc_len - 1
+                and (doc_len == 1 or bool((self.positions[1:doc_len] == self.positions[: doc_len - 1] + 1).all().item()))
+            ):
+                if doc_len <= extent:
+                    layout = FarLayout(
+                        single_doc=True, extent=extent, doc_len=doc_len, q_indices=None, kv_indices=None, docs=None
+                    )
+                    self._far_layouts[extent] = layout
+                    return layout
+                far_len = doc_len - extent
+                far_docs = PackedDocs(
+                    positions=self.positions[:far_len],
+                    doc_ids=self.doc_ids[:far_len],
+                    log_scaling_tau=self.log_scaling_tau[:far_len],
+                    _masks={},
+                    _far_layouts={},
+                )
+                layout = FarLayout(
+                    single_doc=True, extent=extent, doc_len=doc_len, q_indices=None, kv_indices=None, docs=far_docs
+                )
+                self._far_layouts[extent] = layout
+                return layout
+
+        valid_q = torch.nonzero(self.positions >= extent, as_tuple=True)[0]
+        if valid_q.numel() == 0:
+            layout = FarLayout(
+                single_doc=False, extent=extent, doc_len=0, q_indices=valid_q, kv_indices=valid_q, docs=None
+            )
+            self._far_layouts[extent] = layout
+            return layout
+
+        valid_kv = valid_q - extent
+        far_positions = self.positions.index_select(0, valid_q) - extent
+        far_docs = PackedDocs.build(far_positions, n_floor=1, alpha=0.0)
+        layout = FarLayout(
+            single_doc=False,
+            extent=extent,
+            doc_len=0,
+            q_indices=valid_q,
+            kv_indices=valid_kv,
+            docs=far_docs,
+        )
+        self._far_layouts[extent] = layout
+        return layout
+
+    def block_mask(self, window: int | None, *, block_size: int = _DEFAULT_SPARSE_BLOCK_SIZE):
+        cache_key = (window, block_size)
+        if cache_key not in self._masks:
             doc_ids = self.doc_ids
             length = int(doc_ids.shape[0])
-            block_size = _DEFAULT_SPARSE_BLOCK_SIZE
             device = doc_ids.device
 
             def mask_mod(b, h, q_idx, kv_idx):
@@ -292,7 +444,7 @@ class PackedDocs:
             kv_num_blocks, kv_indices = _pack_bool_grid(partial)
             full_kv_num_blocks, full_kv_indices = _pack_bool_grid(all_valid)
             has_full = int(full_kv_num_blocks.max().item()) > 0
-            self._masks[window] = BlockMask.from_kv_blocks(
+            bm = BlockMask.from_kv_blocks(
                 kv_num_blocks,
                 kv_indices,
                 full_kv_num_blocks if has_full else None,
@@ -302,39 +454,261 @@ class PackedDocs:
                 seq_lengths=(length, length),
                 compute_q_blocks=True,
             )
-        return self._masks[window]
+            bm._has_full_blocks = has_full
+            self._masks[cache_key] = bm
+        return self._masks[cache_key]
+
+
+class _MergeNearFarAttention(torch.autograd.Function):
+    """Exact, chunked LSE merge of disjoint near [T,H,D] and far [M,H,D] attention branches.
+
+    Saves only the native-dtype branch outputs and FP32 LSEs (zero extra multi-GB FP32 intermediates)
+    and propagates exact gradients through both merged ``out`` and merged ``lse``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        near_out: torch.Tensor,
+        near_lse: torch.Tensor,
+        far_out: torch.Tensor,
+        far_lse: torch.Tensor,
+        q_indices: torch.Tensor | None,
+        extent: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m = int(far_out.shape[0])
+        work_dtype = torch.float64 if near_out.dtype == torch.float64 else torch.float32
+        out = near_out.clone() if near_out.dtype == work_dtype else near_out.to(work_dtype)
+        lse = near_lse.clone() if near_lse.dtype == work_dtype else near_lse.to(work_dtype)
+        with torch.no_grad():
+            for start in range(0, m, _MERGE_CHUNK_ROWS):
+                end = min(start + _MERGE_CHUNK_ROWS, m)
+                if q_indices is None:
+                    dst = slice(extent + start, extent + end)
+                    on = near_out[dst].to(work_dtype)
+                    ln = near_lse[dst].to(work_dtype)
+                else:
+                    idx = q_indices[start:end]
+                    on = near_out.index_select(0, idx).to(work_dtype)
+                    ln = near_lse.index_select(0, idx).to(work_dtype)
+                of = far_out[start:end].to(work_dtype)
+                lf = far_lse[start:end].to(work_dtype)
+                lm = torch.logaddexp(ln, lf)
+                wn = torch.where(torch.isfinite(ln), torch.exp(ln - lm), torch.zeros_like(ln))
+                wf = torch.where(torch.isfinite(lf), torch.exp(lf - lm), torch.zeros_like(lf))
+                om = wn.unsqueeze(-1) * on + wf.unsqueeze(-1) * of
+                if q_indices is None:
+                    out[dst] = om
+                    lse[dst] = lm
+                else:
+                    out.index_copy_(0, idx, om)
+                    lse.index_copy_(0, idx, lm)
+
+        ctx.set_materialize_grads(False)
+        ctx.extent = extent
+        ctx.has_indices = q_indices is not None
+        ctx.work_dtype = work_dtype
+        if q_indices is not None:
+            ctx.save_for_backward(near_out, near_lse, far_out, far_lse, q_indices)
+        else:
+            ctx.save_for_backward(near_out, near_lse, far_out, far_lse)
+        return out, lse
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor | None, grad_lse: torch.Tensor | None):
+        if ctx.has_indices:
+            near_out, near_lse, far_out, far_lse, q_indices = ctx.saved_tensors
+        else:
+            near_out, near_lse, far_out, far_lse = ctx.saved_tensors
+            q_indices = None
+        extent = ctx.extent
+        work_dtype = ctx.work_dtype
+        m = int(far_out.shape[0])
+
+        d_near_out = grad_out.to(near_out.dtype).clone() if grad_out is not None else None
+        d_near_lse = (
+            grad_lse.to(work_dtype).clone()
+            if grad_lse is not None
+            else torch.zeros_like(near_lse, dtype=work_dtype)
+        )
+        d_far_out = torch.empty_like(far_out) if grad_out is not None else None
+        d_far_lse = torch.empty_like(far_lse, dtype=work_dtype)
+
+        with torch.no_grad():
+            for start in range(0, m, _MERGE_CHUNK_ROWS):
+                end = min(start + _MERGE_CHUNK_ROWS, m)
+                if q_indices is None:
+                    dst = slice(extent + start, extent + end)
+                    on = near_out[dst].to(work_dtype)
+                    ln = near_lse[dst].to(work_dtype)
+                    go = grad_out[dst].to(work_dtype) if grad_out is not None else None
+                    gl = grad_lse[dst].to(work_dtype) if grad_lse is not None else None
+                else:
+                    idx = q_indices[start:end]
+                    on = near_out.index_select(0, idx).to(work_dtype)
+                    ln = near_lse.index_select(0, idx).to(work_dtype)
+                    go = grad_out.index_select(0, idx).to(work_dtype) if grad_out is not None else None
+                    gl = grad_lse.index_select(0, idx).to(work_dtype) if grad_lse is not None else None
+
+                of = far_out[start:end].to(work_dtype)
+                lf = far_lse[start:end].to(work_dtype)
+                lm = torch.logaddexp(ln, lf)
+                wn = torch.where(torch.isfinite(ln), torch.exp(ln - lm), torch.zeros_like(ln))
+                wf = torch.where(torch.isfinite(lf), torch.exp(lf - lm), torch.zeros_like(lf))
+
+                if go is not None:
+                    d_no_chunk = (wn.unsqueeze(-1) * go).to(near_out.dtype)
+                    d_fo_chunk = (wf.unsqueeze(-1) * go).to(far_out.dtype)
+                    delta = (go * (on - of)).sum(dim=-1)
+                    if q_indices is None:
+                        d_near_out[dst] = d_no_chunk
+                    else:
+                        d_near_out.index_copy_(0, idx, d_no_chunk)
+                    d_far_out[start:end] = d_fo_chunk
+                else:
+                    delta = torch.zeros_like(lm)
+
+                gl_base = gl if gl is not None else torch.zeros_like(lm)
+                d_nl_chunk = wn * (gl_base + wf * delta)
+                d_fl_chunk = wf * (gl_base - wn * delta)
+                if q_indices is None:
+                    d_near_lse[dst] = d_nl_chunk
+                else:
+                    d_near_lse.index_copy_(0, idx, d_nl_chunk)
+                d_far_lse[start:end] = d_fl_chunk
+
+        return (
+            d_near_out,
+            d_near_lse.to(near_lse.dtype),
+            d_far_out,
+            d_far_lse.to(far_lse.dtype),
+            None,
+            None,
+        )
+
+
+def _flex_branch(
+    q_THD: torch.Tensor,
+    k_TKD: torch.Tensor,
+    v_TKD: torch.Tensor,
+    *,
+    score_mod,
+    block_mask,
+    scale: float,
+    kernel_options: dict | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    out, aux = _compiled_flex()(
+        q_THD.permute(1, 0, 2).unsqueeze(0),
+        k_TKD.permute(1, 0, 2).unsqueeze(0),
+        v_TKD.permute(1, 0, 2).unsqueeze(0),
+        score_mod=score_mod,
+        block_mask=block_mask,
+        scale=scale,
+        enable_gqa=True,
+        return_aux=AuxRequest(lse=True),
+        kernel_options=kernel_options,
+    )
+    return out[0].permute(1, 0, 2), aux.lse[0].permute(1, 0).float()
 
 
 def relative_attention(
     q_THD: torch.Tensor,
     k_TKD: torch.Tensor,
     v_TKD: torch.Tensor,
-    rel_THE: torch.Tensor,
+    rel_HTE: torch.Tensor,
     docs: PackedDocs,
     *,
     window: int | None,
     scale: float,
+    split_global: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """softmax(scale * q.k + rel[q, h, q - k]) v over causal same-document keys; returns (out fp32 [T,H,D], lse [T,H])."""
-    extent = rel_THE.shape[-1]
-    rel_HTE = rel_THE.permute(1, 0, 2).contiguous()
+    """softmax(scale * q.k + rel[h, q, q - k]) v over causal same-document keys; returns (out fp32 [T,H,D], lse [T,H])."""
+    extent = rel_HTE.shape[-1]
+    if not rel_HTE.is_contiguous():
+        rel_HTE = rel_HTE.contiguous()
 
     def score_mod(score, b, h, q_idx, kv_idx):
         distance = q_idx - kv_idx
         bias = rel_HTE[h, q_idx, distance.clamp(0, extent - 1)]
         return torch.where((distance >= 0) & (distance < extent), score + bias.to(score.dtype), score)
 
-    out, aux = _compiled_flex()(
-        q_THD.permute(1, 0, 2).unsqueeze(0),
-        k_TKD.permute(1, 0, 2).unsqueeze(0),
-        v_TKD.permute(1, 0, 2).unsqueeze(0),
+    use_split = _split_global_attn_enabled() if split_global is None else split_global
+    is_cuda = q_THD.is_cuda
+
+    if window is not None or not use_split:
+        out, lse = _flex_branch(
+            q_THD,
+            k_TKD,
+            v_TKD,
+            score_mod=score_mod,
+            block_mask=docs.block_mask(window),
+            scale=scale,
+            kernel_options=_flex_kernel_options("near", is_cuda=is_cuda),
+        )
+        return out.float(), lse
+
+    # Global attention exact near/far decomposition:
+    # - Near branch (0 <= q - k < extent): O(T * extent) FlexAttention with trainable rel_HTE score_mod.
+    # - Far branch (q - k >= extent, same doc): shifted plain causal FlexAttention with score_mod=None,
+    #   removing captured-tensor atomic gradient scatter from >99% of global attention pairs at 128k-348k.
+    near_out, near_lse = _flex_branch(
+        q_THD,
+        k_TKD,
+        v_TKD,
         score_mod=score_mod,
-        block_mask=docs.block_mask(window),
+        block_mask=docs.block_mask(extent - 1),
         scale=scale,
-        enable_gqa=True,
-        return_aux=AuxRequest(lse=True),
+        kernel_options=_flex_kernel_options("near", is_cuda=is_cuda),
     )
-    return out[0].permute(1, 0, 2).float(), aux.lse[0].permute(1, 0)
+
+    layout = docs.far_layout(extent)
+    if layout.docs is None:
+        return near_out.float(), near_lse
+
+    if layout.single_doc:
+        far_len = layout.doc_len - extent
+        q_far = q_THD[extent : layout.doc_len]
+        k_far = k_TKD[:far_len]
+        v_far = v_TKD[:far_len]
+    else:
+        assert layout.q_indices is not None and layout.kv_indices is not None
+        q_far = q_THD.index_select(0, layout.q_indices)
+        k_far = k_TKD.index_select(0, layout.kv_indices)
+        v_far = v_TKD.index_select(0, layout.kv_indices)
+
+    far_opts = _flex_kernel_options("far", is_cuda=is_cuda)
+    # Blackwell FA4 (BACKEND="FLASH") requires block_size=256 and at least one full 256x256 block
+    # (has_full=True); tiny/unfilled far tails (<512 tokens or short packed docs) fail FA4 launch
+    # and run in microseconds on TRITON.
+    far_block_mask = None
+    if far_opts is not None and far_opts.get("BACKEND") == "FLASH":
+        if int(q_far.shape[0]) >= _FAR_FLASH_MIN_TOKENS:
+            candidate_bm = layout.docs.block_mask(None, block_size=256)
+            if getattr(candidate_bm, "_has_full_blocks", False):
+                far_block_mask = candidate_bm
+        if far_block_mask is None:
+            far_opts = {"BACKEND": "TRITON"}
+    if far_block_mask is None:
+        far_block_mask = layout.docs.block_mask(None, block_size=_DEFAULT_SPARSE_BLOCK_SIZE)
+
+    far_out, far_lse = _flex_branch(
+        q_far,
+        k_far,
+        v_far,
+        score_mod=None,
+        block_mask=far_block_mask,
+        scale=scale,
+        kernel_options=far_opts,
+    )
+
+    return _MergeNearFarAttention.apply(
+        near_out,
+        near_lse,
+        far_out,
+        far_lse,
+        None if layout.single_doc else layout.q_indices,
+        extent,
+    )
 
 
 class Inkling2Attention(Module):
@@ -411,6 +785,70 @@ class Inkling2Attention(Module):
         return self.wo_ud(out.reshape(tokens, -1).to(q_in.dtype))
 
 
+_SWIGLU_CHUNK_ROWS = 65536
+
+
+class _ChunkedSoftcappedSwiGLU(torch.autograd.Function):
+    """Exact fp32 SoftcappedSwiGLU saving only native-dtype (gate, up) and chunking rows to bound VRAM."""
+
+    @staticmethod
+    def forward(ctx, gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
+        ctx.save_for_backward(gate, up)
+        ctx.gate_cap = float(gate_cap)
+        ctx.up_cap = float(up_cap)
+        orig_shape = gate.shape
+        g2 = gate.reshape(-1, orig_shape[-1])
+        u2 = up.reshape(-1, orig_shape[-1])
+        out = torch.empty_like(g2)
+        n = g2.shape[0]
+        with torch.no_grad():
+            for start in range(0, n, _SWIGLU_CHUNK_ROWS):
+                end = min(start + _SWIGLU_CHUNK_ROWS, n)
+                gf = g2[start:end].float()
+                uf = u2[start:end].float()
+                cg = ctx.gate_cap * torch.tanh(gf / ctx.gate_cap) if ctx.gate_cap > 0 else gf
+                cu = ctx.up_cap * torch.tanh(uf / ctx.up_cap) if ctx.up_cap > 0 else uf
+                out[start:end] = (cg * torch.sigmoid(gf) * cu).to(gate.dtype)
+        return out.view(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gate, up = ctx.saved_tensors
+        gate_cap, up_cap = ctx.gate_cap, ctx.up_cap
+        orig_shape = gate.shape
+        g2 = gate.reshape(-1, orig_shape[-1])
+        u2 = up.reshape(-1, orig_shape[-1])
+        go2 = grad_out.reshape(-1, orig_shape[-1])
+        dg = torch.empty_like(g2)
+        du = torch.empty_like(u2)
+        n = g2.shape[0]
+        with torch.no_grad():
+            for start in range(0, n, _SWIGLU_CHUNK_ROWS):
+                end = min(start + _SWIGLU_CHUNK_ROWS, n)
+                gf = g2[start:end].float()
+                uf = u2[start:end].float()
+                gof = go2[start:end].float()
+                sig = torch.sigmoid(gf)
+                if gate_cap > 0:
+                    tg = torch.tanh(gf / gate_cap)
+                    cg = gate_cap * tg
+                    dcg = 1.0 - tg * tg
+                else:
+                    cg = gf
+                    dcg = 1.0
+                if up_cap > 0:
+                    tu = torch.tanh(uf / up_cap)
+                    cu = up_cap * tu
+                    dcu = 1.0 - tu * tu
+                else:
+                    cu = uf
+                    dcu = 1.0
+                cg_sig = cg * sig
+                dg[start:end] = (gof * cu * (dcg * sig + cg_sig * (1.0 - sig))).to(gate.dtype)
+                du[start:end] = (gof * cg_sig * dcu).to(up.dtype)
+        return dg.view(orig_shape), du.view(orig_shape), None, None
+
+
 class SoftcappedSwiGLU(BinaryActivationFn):
     """softcap(gate) * sigmoid(gate) * softcap(up); the sigmoid sees the uncapped gate."""
 
@@ -424,10 +862,7 @@ class SoftcappedSwiGLU(BinaryActivationFn):
         self.up_cap = config.up_cap
 
     def _activation_fn(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        gate_f, up_f = gate.float(), up.float()
-        capped_gate = self.gate_cap * torch.tanh(gate_f / self.gate_cap) if self.gate_cap > 0 else gate_f
-        capped_up = self.up_cap * torch.tanh(up_f / self.up_cap) if self.up_cap > 0 else up_f
-        return (capped_gate * torch.sigmoid(gate_f) * capped_up).to(gate.dtype)
+        return _ChunkedSoftcappedSwiGLU.apply(gate, up, self.gate_cap, self.up_cap)
 
 
 class MessageController(Module):
@@ -449,9 +884,24 @@ class MessageController(Module):
         nn.init.zeros_(self.gain_weight)
         nn.init.zeros_(self.forget_weight)
 
-    def forward(self, destination: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
+    def _forward_chunk(self, destination: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
         normalized = _rms_normalize(torch.stack((destination.float(), message.float()), dim=1))
         hidden = F.linear(normalized.flatten(1).bfloat16(), self.down_weight.bfloat16())
         gain = F.linear(hidden, self.gain_weight.bfloat16()).float()
         forget = F.linear(hidden, self.forget_weight.bfloat16()).float()
         return (1.0 - torch.tanh(forget)) * destination.float() + torch.tanh(gain) * message.float()
+
+    def forward(self, destination: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
+        n = destination.shape[0]
+        if n > _CONTROLLER_CHUNK_ROWS:
+            use_ckpt = torch.is_grad_enabled()
+            d_chunks = torch.split(destination, _CONTROLLER_CHUNK_ROWS, dim=0)
+            m_chunks = torch.split(message, _CONTROLLER_CHUNK_ROWS, dim=0)
+            chunks = []
+            for d_c, m_c in zip(d_chunks, m_chunks, strict=True):
+                if use_ckpt:
+                    chunks.append(checkpoint(self._forward_chunk, d_c, m_c, use_reentrant=False))
+                else:
+                    chunks.append(self._forward_chunk(d_c, m_c))
+            return torch.cat(chunks, dim=0)
+        return self._forward_chunk(destination, message)
