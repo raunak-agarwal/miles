@@ -60,8 +60,15 @@ def test_the_export_is_the_source_checkpoint_with_the_trained_tensors_replaced(t
 def test_export_rejects_a_destination_inside_the_source(tmp_path):
     from miles.backends.torchtitan_utils import hf_export
 
+    source = tmp_path / "source"
+    source.mkdir()
     with pytest.raises(ValueError, match="outside the source"):
-        hf_export.save_hf_checkpoint(None, hf_checkpoint=str(tmp_path), path=str(tmp_path / "export"))
+        hf_export.save_hf_checkpoint(None, hf_checkpoint=str(source), path=str(source / "export"))
+    # Also reject an ancestor or identical destination so atomic swap can never delete the source tree.
+    with pytest.raises(ValueError, match="outside the source"):
+        hf_export.save_hf_checkpoint(None, hf_checkpoint=str(source), path=str(tmp_path))
+    with pytest.raises(ValueError, match="outside the source"):
+        hf_export.save_hf_checkpoint(None, hf_checkpoint=str(source), path=str(source))
 
 
 def test_failed_write_still_consumes_all_collective_weights(tmp_path, monkeypatch):

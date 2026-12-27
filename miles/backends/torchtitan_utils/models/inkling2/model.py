@@ -173,12 +173,20 @@ class _TiledSoftcappedNLL(torch.autograd.Function):
                     d_raw = d_logits
 
                 d_raw_in = d_raw.to(x_ND.dtype)
+                del raw_logits, logits, tanh_val, probs, d_logits, d_raw
                 if use_cuda_mm:
                     grad_x[start:end] = torch.mm(d_raw_in, w_valid, out_dtype=torch.float32).to(x_ND.dtype)
-                    grad_w_valid_fp32.add_(torch.mm(d_raw_in.t(), x_tile, out_dtype=torch.float32))
+                    torch.addmm(
+                        grad_w_valid_fp32,
+                        d_raw_in.t(),
+                        x_tile,
+                        out_dtype=torch.float32,
+                        out=grad_w_valid_fp32,
+                    )
                 else:
                     grad_x[start:end] = torch.mm(d_raw_in.float(), w_valid.float()).to(x_ND.dtype)
-                    grad_w_valid_fp32.add_(torch.mm(d_raw_in.float().t(), x_tile.float()))
+                    grad_w_valid_fp32.addmm_(d_raw_in.float().t(), x_tile.float())
+                del d_raw_in
 
         grad_w = torch.zeros_like(w_VD)
         grad_w[:v_valid] = grad_w_valid_fp32.to(w_VD.dtype)
@@ -488,8 +496,10 @@ class Inkling2Model(Decoder):
         with torch.no_grad():
             image_embeds = encode_images_chunked(
                 vision_tower,
-                patches.to(device=partial.device, dtype=torch.bfloat16),
+                patches,
                 grid_thw.detach().cpu(),
+                device=partial.device,
+                dtype=torch.bfloat16,
             )
         if image_embeds.shape[0] != positions.numel():
             raise ValueError(
@@ -507,7 +517,7 @@ class Inkling2Model(Decoder):
         batch: dict,
         *,
         calculate_per_token_loss: bool,
-        tile_size: int = 2048,
+        tile_size: int = 512,
         temperature: float = 1.0,
     ) -> torch.Tensor:
         """Compute exact shifted SFT negative log-likelihood via a single FSDP2-safe tiled LM-head call."""

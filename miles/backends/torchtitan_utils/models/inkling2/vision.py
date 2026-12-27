@@ -524,23 +524,31 @@ def encode_images_chunked(
     vision_grid_thw: torch.Tensor,
     *,
     max_patches: int = _MAX_MERGED_PATCHES_PER_VISION_CHUNK,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Run any Inkling2 vision tower in whole-image chunks bounded by ``max_patches`` merged patches.
 
     ViT attention is strictly per-image, so chunking across whole images is mathematically
-    identical while capping peak activation VRAM for both SGLang's encoder and the pure-PyTorch
-    fallback on 100+-image episodes.
+    identical while capping peak activation VRAM (and host-to-device patch transfer when ``device``
+    is supplied for CPU-staged patches) for both SGLang's encoder and the pure-PyTorch fallback.
     """
     if vision_grid_thw.device.type != "cpu" or vision_grid_thw.ndim != 2 or vision_grid_thw.shape[1] != 3:
         raise ValueError("vision_grid_thw must be a CPU tensor with shape [num_images, 3]")
     if vision_grid_thw.dtype not in (torch.int32, torch.int64):
         raise ValueError("vision_grid_thw must contain integer dimensions")
+
+    def _to_target(chunk: torch.Tensor) -> torch.Tensor:
+        if device is None and dtype is None:
+            return chunk
+        return chunk.to(device=device or chunk.device, dtype=dtype or chunk.dtype)
+
     grid = vision_grid_thw.tolist()
     if not grid:
-        return vision_tower(vision_patches_bthwc, vision_grid_thw)
+        return vision_tower(_to_target(vision_patches_bthwc), vision_grid_thw)
     total_patches = sum(h * w for _, h, w in grid)
     if total_patches <= max_patches or len(grid) == 1:
-        return vision_tower(vision_patches_bthwc, vision_grid_thw)
+        return vision_tower(_to_target(vision_patches_bthwc), vision_grid_thw)
 
     outputs: list[torch.Tensor] = []
     patch_offset = 0
@@ -551,7 +559,7 @@ def encode_images_chunked(
         if idx > img_start and chunk_patches + n > max_patches:
             outputs.append(
                 vision_tower(
-                    vision_patches_bthwc[patch_offset : patch_offset + chunk_patches],
+                    _to_target(vision_patches_bthwc[patch_offset : patch_offset + chunk_patches]),
                     vision_grid_thw[img_start:idx],
                 )
             )
@@ -562,7 +570,7 @@ def encode_images_chunked(
     if img_start < len(grid):
         outputs.append(
             vision_tower(
-                vision_patches_bthwc[patch_offset : patch_offset + chunk_patches],
+                _to_target(vision_patches_bthwc[patch_offset : patch_offset + chunk_patches]),
                 vision_grid_thw[img_start:],
             )
         )

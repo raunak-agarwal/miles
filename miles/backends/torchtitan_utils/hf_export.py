@@ -27,8 +27,10 @@ def save_hf_checkpoint(trainer, *, hf_checkpoint: str, path: str) -> None:
     Trained tensors keep the source checkpoint's dtypes; tensors the trainer does not hold (frozen towers,
     MTP) and the non-weight files are copied from ``hf_checkpoint``.
     """
-    if Path(path).resolve().is_relative_to(Path(hf_checkpoint).resolve()):
-        raise ValueError("HF export directory must be outside the source checkpoint")
+    target = Path(path).resolve()
+    source = Path(hf_checkpoint).resolve()
+    if target.is_relative_to(source) or source.is_relative_to(target):
+        raise ValueError("HF export directory must be outside the source checkpoint and must not be an ancestor of it")
     weights = hf_weights(trainer, complete_across_pp=True)
     with agree_on_failure_context(context="HF checkpoint export"):
         try:

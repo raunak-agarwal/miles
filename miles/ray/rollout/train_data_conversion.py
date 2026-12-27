@@ -645,6 +645,7 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "weight_versions",
             "adapter_slots",
             "loss_weights",
+            "sample_weights",
             "advantages",
             "target_tokens",
         ]:

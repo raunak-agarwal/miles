@@ -476,26 +476,46 @@ def test_sparse_block_mask_matches_dense_reference_exactly() -> None:
             return keep
 
         ref_bm = create_block_mask(ref_mask_mod, 1, 1, t, t, device=positions.device, _compile=False)
-        # Every block classification (0=empty, 1=partial, 2=full) matches PyTorch's dense create_block_mask.
         assert torch.equal(bm.to_dense(), ref_bm.to_dense()), f"BlockMask mismatch for window={window}"
-        # Reconstruct full [T, T] token mask from bm's block classification + mask_mod and verify against exact dense ref.
+
+        def _unpack_blocks(num_blocks_t: torch.Tensor | None, indices_t: torch.Tensor | None, n_b: int) -> torch.Tensor:
+            grid = torch.zeros((n_b, n_b), dtype=torch.bool)
+            if num_blocks_t is None or indices_t is None:
+                return grid
+            nb = num_blocks_t[0, 0]
+            idx_2d = indices_t[0, 0]
+            for q_b in range(n_b):
+                k_cnt = int(nb[q_b].item())
+                if k_cnt > 0:
+                    grid[q_b, idx_2d[q_b, :k_cnt].long()] = True
+            return grid
+
+        bs = bm.BLOCK_SIZE[0]
+        n_blocks = (t + bs - 1) // bs
+        partial_grid = _unpack_blocks(bm.kv_num_blocks, bm.kv_indices, n_blocks)
+        full_grid = _unpack_blocks(bm.full_kv_num_blocks, bm.full_kv_indices, n_blocks)
+        ref_partial = _unpack_blocks(ref_bm.kv_num_blocks, ref_bm.kv_indices, n_blocks)
+        ref_full = _unpack_blocks(ref_bm.full_kv_num_blocks, ref_bm.full_kv_indices, n_blocks)
+
+        assert not (partial_grid & full_grid).any(), f"Overlapping partial/full blocks for window={window}"
+        assert torch.equal(partial_grid, ref_partial), f"Partial block grid mismatch for window={window}"
+        assert torch.equal(full_grid, ref_full), f"Full block grid mismatch for window={window}"
+        if window is None or window >= 256:
+            assert full_grid.any(), f"Expected non-empty full-block shortcut for window={window}"
+
+        # Reconstruct full [T, T] token mask using separate partial + full block grids and verify against dense ref.
         dist_mat = idx[:, None] - idx[None, :]
         expected = (dist_mat >= 0) & (docs.doc_ids[:, None] == docs.doc_ids[None, :])
         if window is not None:
             expected = expected & (dist_mat <= window)
-        block_grid = bm.to_dense()[0, 0]
-        bs = bm.BLOCK_SIZE[0]
         reconstructed = torch.zeros((t, t), dtype=torch.bool)
-        for qb in range(block_grid.shape[0]):
+        for qb in range(n_blocks):
             q0, q1 = qb * bs, min((qb + 1) * bs, t)
-            for kb in range(block_grid.shape[1]):
-                code = int(block_grid[qb, kb].item())
-                if code == 0:
-                    continue
+            for kb in range(n_blocks):
                 k0, k1 = kb * bs, min((kb + 1) * bs, t)
-                if code == 2:
+                if full_grid[qb, kb]:
                     reconstructed[q0:q1, k0:k1] = True
-                else:
+                elif partial_grid[qb, kb]:
                     q_sub = torch.arange(q0, q1)[:, None]
                     k_sub = torch.arange(k0, k1)[None, :]
                     reconstructed[q0:q1, k0:k1] = bm.mask_mod(0, 0, q_sub, k_sub)
@@ -677,18 +697,24 @@ def test_strict_vision_placement_and_adjacent_token_space_core(tmp_path: Path) -
         )
 
     # Outer whole-image chunker works on any tower (even one without internal chunking)
+    # and converts only each chunk via device/dtype rather than copying the full tensor upfront.
     call_grids: list[list[list[int]]] = []
+    call_dtypes: list[torch.dtype] = []
 
     class _NoChunkTower(torch.nn.Module):
         def forward(self, p: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
             call_grids.append(g.tolist())
+            call_dtypes.append(p.dtype)
             return p[:, 0, 0, 0, :2].float()
 
-    p3 = torch.randn(10, 2, 40, 40, 3, dtype=torch.bfloat16)
+    p3 = torch.randn(10, 2, 40, 40, 3, dtype=torch.float32)
     g3 = torch.tensor([[1, 2, 2], [1, 1, 2], [1, 2, 2]], dtype=torch.int64)  # 4, 2, 4 patches
-    out_chunked = encode_images_chunked(_NoChunkTower(), p3, g3, max_patches=6)
+    out_chunked = encode_images_chunked(
+        _NoChunkTower(), p3, g3, max_patches=6, device=torch.device("cpu"), dtype=torch.bfloat16
+    )
     assert call_grids == [[[1, 2, 2], [1, 1, 2]], [[1, 2, 2]]]
-    assert torch.equal(out_chunked, p3[:, 0, 0, 0, :2].float())
+    assert call_dtypes == [torch.bfloat16, torch.bfloat16]
+    assert torch.equal(out_chunked, p3.to(torch.bfloat16)[:, 0, 0, 0, :2].float())
 
     # Adjacent images in Inkling2TokenSpaceCore (both expansion & rebuild) + bounds validation
     core = Inkling2TokenSpaceCore(image_token_id=img_tok)
@@ -715,7 +741,7 @@ def test_strict_vision_placement_and_adjacent_token_space_core(tmp_path: Path) -
 
 
 def test_privacy_redaction_canaries_and_sft_runtime_guards(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """P1.1, P1.4, P1.5, P1.7, P1.8, P1.9, P1.10, P1.11: zero PHI/base64 leaks in logs & exceptions,
     SFT skips redundant scoring pass, RLLossAdapter disarms, and CLI/rollout guards fire loudly."""
@@ -724,8 +750,11 @@ def test_privacy_redaction_canaries_and_sft_runtime_guards(
     from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
     from miles.backends.torchtitan_utils.loss import RLLossAdapter
     from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
+    from miles.platforms import current_platform
     from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data
     from miles.utils.media_refs import materialize_media_ref
+
+    monkeypatch.setattr(current_platform, "current_device", lambda: torch.device("cpu"))
 
     # 1) media_refs redaction canaries
     secret_path = str(tmp_path / "SECRET_PATIENT_MRN_998877.png")
@@ -786,9 +815,24 @@ def test_privacy_redaction_canaries_and_sft_runtime_guards(
     data_iter, num_mbs = actor._score_rollout(runner, rollout_data)
     assert num_mbs == [1] and data_iter is not None
 
-    # 4) sample_weights propagation through convert_samples_to_train_data
-    s1 = Sample(tokens=[1, 2, 3], response_length=2, loss_mask=[1, 1], reward=0.0, index=0, train_metadata={"sample_weight": 1.0})
-    s2 = Sample(tokens=[1, 2, 3], response_length=2, loss_mask=[1, 1], reward=0.0, index=1, train_metadata={"sample_weight": 0.5})
+    # 4) End-to-end sample_weights propagation: convert -> 8-rank DP sharding (_package_shards) ->
+    #    process_rollout_data_shard -> prepare_rollout_data -> get_batch!
+    from miles.ray.rollout.train_data_conversion import process_rollout_data_shard, split_train_data_by_dp
+    from miles.utils.dp_schedule import TrainParallelConfig
+
+    weights_by_idx = [1.0, 0.5, 1.0, 0.5, 1.0, 0.25, 0.75, 1.0]
+    lengths_by_idx = [10, 40, 14, 32, 22, 18, 28, 12]
+    dp_samples = [
+        Sample(
+            tokens=list(range(1, n + 1)),
+            response_length=4,
+            loss_mask=[1, 1, 1, 1],
+            reward=0.0,
+            index=i,
+            train_metadata={"sample_weight": w},
+        )
+        for i, (n, w) in enumerate(zip(lengths_by_idx, weights_by_idx, strict=True))
+    ]
     conv_args = Namespace(
         reward_key=None,
         length_penalty_coeff=0.0,
@@ -811,9 +855,49 @@ def test_privacy_redaction_canaries_and_sft_runtime_guards(
         overlong_penalty_factor=0.0,
         overlong_reward_penalty=False,
         ci_test=False,
+        global_batch_size=8,
+        micro_batch_size=1,
+        use_dynamic_batch_size=False,
+        qkv_format="thd",
+        enable_witness=False,
+        debug_rollout_only=False,
+        true_on_policy_mode=False,
+        balance_data=True,
+        backend=Namespace(global_batch_size=8, micro_batch_size=1, bf16=True, fp16=False, compress_ratios=None),
     )
-    td = convert_samples_to_train_data(conv_args, [s1, s2], {}, None, None)
-    assert td["sample_weights"] == [1.0, 0.5]
+    td = convert_samples_to_train_data(conv_args, dp_samples, {}, None, None)
+    assert td["sample_weights"] == weights_by_idx
+    td["total_lengths"] = list(lengths_by_idx)
+    shards = split_train_data_by_dp(
+        conv_args,
+        td,
+        TrainParallelConfig(
+            dp_size=8,
+            cp_size=1,
+            vpp_size=1,
+            microbatch_group_size_per_vp_stage=1,
+            independent_dp=False,
+            supports_precomputed_schedule=False,
+        ),
+    )
+    assert len(shards) == 8
+    seen_indices: list[int] = []
+    for shard in shards:
+        assert "sample_weights" in shard, "sample_weights dropped by _package_shards!"
+        proc_shard = process_rollout_data_shard(conv_args, dict(shard))
+        prep_shard = prepare_rollout_data(conv_args, proc_shard, sample_device=torch.device("cpu"))
+        it = DataIterator(prep_shard, micro_batch_size=1)
+        mb = get_batch(
+            it,
+            keys=["tokens", "loss_masks", "total_lengths", "response_lengths", "sample_weights", "sample_indices"],
+            pad_multiplier=1,
+            qkv_format="thd",
+            get_position_ids=True,
+        )
+        idx = int(mb["sample_indices"][0])
+        seen_indices.append(idx)
+        assert mb["sample_weights"] == [weights_by_idx[idx]]
+    assert sorted(seen_indices) == list(range(8))
 
     # 5) TorchTitan CLI guards: max_seq_len=None & rollout_max_response_len=None no longer crashes with TypeError;
     #    --save-hf without --save fails loudly.

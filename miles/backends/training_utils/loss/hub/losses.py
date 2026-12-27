@@ -496,7 +496,7 @@ def sft_loss_function(
     tiled_model = batch.get("tiled_sft_model")
     if tiled_model is not None:
         chunk_size = getattr(args, "log_probs_chunk_size", -1)
-        tile_size = chunk_size if chunk_size and chunk_size > 0 else 2048
+        tile_size = chunk_size if chunk_size and chunk_size > 0 else 512
         loss = tiled_model.compute_tiled_sft_loss(
             logits.squeeze(0),
             batch,
