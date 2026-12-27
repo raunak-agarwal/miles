@@ -17,6 +17,7 @@ from miles.utils.orchestration_utils import (
     init_orchestration_script,
     parse_orchestrator_startup_info,
 )
+from miles.utils.tracking_utils import tracking as tracking_utils
 
 logger = logging.getLogger(__name__)
 
@@ -69,10 +70,32 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     eval_dispatcher = EvalDispatcher(args, actor_model, rollout_executor)
     disposer.add(eval_dispatcher.drain)
 
+    val_nll_dir = getattr(getattr(args, "backend", None), "titan_val_nll_dir", None) or getattr(
+        args, "titan_val_nll_dir", None
+    )
+    val_nll_interval = (
+        getattr(getattr(args, "backend", None), "titan_val_nll_interval", None)
+        or getattr(args, "titan_val_nll_interval", None)
+        or getattr(args, "save_interval", None)
+    )
+
+    async def run_offline_val_nll(rollout_id: int, *, step: int, epoch: float, ensure_loaded: bool = False) -> None:
+        if ensure_loaded and args.offload_train:
+            await actor_model.onload()
+        try:
+            metrics = await actor_model.eval_offline_val_nll(rollout_id, step=step, epoch=epoch)
+            if metrics:
+                tracking_utils.log(args, metrics, step_key="eval/step")
+        finally:
+            if ensure_loaded and args.offload_train:
+                await actor_model.offload()
+
     # special case for eval-only
     if args.num_rollout == 0 and args.eval_interval is not None:
         await inference_controller.prepare_eval()
         await eval_dispatcher.dispatch(0, hf_dir=args.hf_checkpoint)
+    if args.num_rollout == 0 and val_nll_dir is not None:
+        await run_offline_val_nll(0, step=0, epoch=0.0, ensure_loaded=True)
 
     pure_sft = (
         args.debug_train_only
@@ -122,6 +145,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await eval_dispatcher.dispatch(0, hf_dir=args.hf_checkpoint)
         else:
             await eval_dispatcher.dispatch(args.start_rollout_id - 1)
+    if (
+        args.num_rollout > args.start_rollout_id
+        and val_nll_dir is not None
+        and args.start_rollout_id == 0
+        and not args.skip_eval_before_train
+    ):
+        await run_offline_val_nll(0, step=0, epoch=0.0, ensure_loaded=True)
 
     # train loop.
     # note that for async training, one can change the position of the sync operation(ray.get).
@@ -157,6 +187,13 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         await rollout_executor.release(rollout_id)
 
         await checkpointer.after_train(rollout_id)
+
+        if val_nll_dir is not None and should_run_periodic_action(
+            rollout_id, val_nll_interval, num_rollout_per_epoch, args.num_rollout
+        ):
+            val_step = rollout_id + 1
+            epoch_denom = float(val_nll_interval or num_rollout_per_epoch or 1)
+            await run_offline_val_nll(rollout_id, step=val_step, epoch=val_step / epoch_denom, ensure_loaded=False)
 
         # One predicate for both blocks: the handoff below exists to feed this eval on the last rollout.
         eval_due = should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch, args.num_rollout)

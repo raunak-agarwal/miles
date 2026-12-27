@@ -357,6 +357,10 @@ class TrainRayActor(NodeProbeMixin):
         """Export current weights as an HF checkpoint to ``path`` (eval snapshots)."""
         raise NotImplementedError(f"{type(self).__name__} does not support HF export")
 
+    def eval_offline_val_nll(self, rollout_id: int, *, step: int, epoch: float) -> dict[str, float | int] | None:
+        """Run lockstep in-trainer offline validation NLL evaluation and return rank 0's W&B metrics."""
+        raise NotImplementedError(f"{type(self).__name__} does not support offline val NLL evaluation")
+
     @abc.abstractmethod
     def update_weights(
         self,

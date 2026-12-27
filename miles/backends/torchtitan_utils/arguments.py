@@ -49,6 +49,11 @@ class TorchtitanArgs(FSDPArgs):
     # with --optimizer-cpu-offload: fp32 params and grads stay on the device and only the AdamW update runs on the host,
     # one grad copy down and one param copy up per step (host_adamw.py); without it they live on the host too
     titan_params_on_device: bool = False
+    # optional in-trainer offline validation NLL evaluation (Inkling2 val_nll_dataset.{json,npz})
+    titan_val_nll_dir: str | None = None
+    titan_val_nll_interval: int | None = None
+    titan_val_nll_out_dir: str | None = None
+    titan_val_nll_tile_size: int = 1024
 
 
 def build_torchtitan_parser(extra_args_provider=None):
@@ -117,6 +122,22 @@ def validate_torchtitan_args(args) -> None:
         raise ValueError(f"--titan-fp8-recipe {args.titan_fp8_recipe!r}: expected one of {TITAN_FP8_RECIPES}")
     if args.titan_fp8_filter_fqns and args.titan_fp8_recipe is None:
         raise ValueError("--titan-fp8-filter-fqns requires --titan-fp8-recipe")
+    val_nll_dir = getattr(args, "titan_val_nll_dir", None)
+    val_nll_interval = getattr(args, "titan_val_nll_interval", None)
+    val_nll_tile_size = getattr(args, "titan_val_nll_tile_size", 1024)
+    if val_nll_interval is not None and val_nll_interval <= 0:
+        raise ValueError(f"--titan-val-nll-interval must be positive, got {val_nll_interval}")
+    if val_nll_tile_size is not None and val_nll_tile_size <= 0:
+        raise ValueError(f"--titan-val-nll-tile-size must be positive, got {val_nll_tile_size}")
+    if val_nll_dir is not None:
+        from pathlib import Path
+
+        if args.titan_model_name != "inkling2":
+            raise ValueError("--titan-val-nll-dir requires --titan-model-name inkling2")
+        if args.context_parallel_size != 1 or args.pipeline_model_parallel_size != 1:
+            raise ValueError("--titan-val-nll-dir requires CP=1 and PP=1")
+        if not (Path(val_nll_dir) / "val_nll_dataset.json").is_file():
+            raise FileNotFoundError(f"--titan-val-nll-dir is missing val_nll_dataset.json: {val_nll_dir}")
     _validate_platform_args(args)
     if args.update_weight_transfer_mode == "ici" and tpu_shared_slice.spec() is None:
         raise ValueError(

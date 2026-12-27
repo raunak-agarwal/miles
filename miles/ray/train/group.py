@@ -504,6 +504,18 @@ class TrainerController:
             max_attempts=RETRY_MAX_ATTEMPTS,
         )
 
+    async def eval_offline_val_nll(
+        self, rollout_id: int, *, step: int, epoch: float
+    ) -> dict[str, float | int] | None:
+        """Run lockstep offline validation NLL on cell 0 and return rank 0's W&B metrics."""
+        results = await self._execute_first_alive(
+            "eval_offline_val_nll", rollout_id=rollout_id, step=step, epoch=epoch
+        )
+        for item in results:
+            if item is not None:
+                return item
+        return None
+
     async def update_weights(
         self, info: UpdatableEngines, rollout_id: int | None = None, export_dir: str | None = None
     ) -> WeightUpdateOutput:

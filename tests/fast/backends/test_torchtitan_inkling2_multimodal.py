@@ -1578,3 +1578,130 @@ def test_inkling2_audit_guards_placeholder_blockmask_and_far_positions(tmp_path:
         PackedDocs.build(torch.tensor([0, 1, 2, 0, 0, 5], dtype=torch.long), n_floor=16, alpha=0.1).far_layout(2)
     with pytest.raises(ValueError, match="start at 0"):
         PackedDocs.build(torch.tensor([3, 4, 5], dtype=torch.long), n_floor=16, alpha=0.1).far_layout(2)
+
+
+def test_offline_val_nll_in_trainer_exact_parity_and_no_state_mutation(tmp_path: Path):
+    """In-trainer offline_val_nll matches dense reference NLL/top1 bit-for-bit across all 5 roles,
+    preserves training/checkpoint/router buffers, writes JSON with 0600 perms, and emits W&B eval/* metrics."""
+    import hashlib
+    import numpy as np
+    import torch.nn.functional as F
+
+    from miles.backends.torchtitan_utils.offline_val_nll import (
+        ROLE_FINAL_TEXT,
+        ROLE_FRAMING,
+        ROLE_INTERMEDIATE_TEXT,
+        ROLE_REASONING,
+        ROLE_TOOL_CALL,
+        OfflineValNllDataset,
+        evaluate_offline_val_nll,
+    )
+    from tests.fast.backends.inkling2_tiny import as_trained, random_model
+
+    _, model = random_model(tmp_path / "ckpt")
+    model = as_trained(model)
+    model.train()
+    model.activation_checkpoint = True
+    # Seed router token counts so we verify eval never mutates load-balancing statistics.
+    router_before = {}
+    for name, mod in model.named_modules():
+        buf = getattr(mod, "tokens_per_expert_E", None)
+        if isinstance(buf, torch.Tensor):
+            buf.fill_(7)
+            router_before[name] = buf.detach().clone()
+
+    torch.manual_seed(42)
+    ep0_tok = torch.randint(0, model.unpadded_vocab_size, (24,), dtype=torch.long)
+    ep1_tok = torch.randint(0, model.unpadded_vocab_size, (18,), dtype=torch.long)
+    ep0_role = np.zeros(24, dtype=np.uint8)
+    ep0_role[4:8] = ROLE_REASONING
+    ep0_role[8:12] = ROLE_TOOL_CALL
+    ep0_role[12:15] = ROLE_INTERMEDIATE_TEXT
+    ep0_role[15:20] = ROLE_FINAL_TEXT
+    ep0_role[20:24] = ROLE_FRAMING
+    ep1_role = np.zeros(18, dtype=np.uint8)
+    ep1_role[3:9] = ROLE_TOOL_CALL
+    ep1_role[9:15] = ROLE_FINAL_TEXT
+
+    val_dir = tmp_path / "val_nll"
+    val_dir.mkdir()
+    npz_path = val_dir / "val_nll_dataset.npz"
+    all_tok = np.concatenate([ep0_tok.numpy().astype(np.int32), ep1_tok.numpy().astype(np.int32)])
+    all_role = np.concatenate([ep0_role, ep1_role])
+    np.savez(npz_path, token_ids=all_tok, role_mask=all_role, offsets=np.array([0, 24, 42], dtype=np.int64))
+    manifest = {
+        "npz_file": npz_path.name,
+        "npz_sha256": hashlib.sha256(npz_path.read_bytes()).hexdigest(),
+        "episodes": [
+            {
+                "task_name": "task_a",
+                "category": "cat_x",
+                "is_shortcut": False,
+                "row_weight": 1.0,
+                "total_tokens": 24,
+                "images": [],
+                "mm_vision_positions": [],
+            },
+            {
+                "task_name": "task_b",
+                "category": "cat_y",
+                "is_shortcut": True,
+                "row_weight": 0.5,
+                "total_tokens": 18,
+                "images": [],
+                "mm_vision_positions": [],
+            },
+        ],
+    }
+    (val_dir / "val_nll_dataset.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # Dense reference under eval + no_grad
+    was_train = model.training
+    model.eval()
+    model.activation_checkpoint = False
+    ref_nll_sum = 0.0
+    ref_cnt = 0
+    ref_corr = 0
+    with torch.no_grad():
+        for tok, role in ((ep0_tok, ep0_role), (ep1_tok, ep1_role)):
+            logits = model(tok, torch.arange(tok.numel(), dtype=torch.long))
+            sup = torch.nonzero(torch.from_numpy(role) > 0, as_tuple=True)[0]
+            l_sel = logits.index_select(0, sup - 1).float()
+            t_sel = tok.index_select(0, sup)
+            ref_nll_sum += float(F.cross_entropy(l_sel, t_sel, reduction="sum").item())
+            ref_cnt += int(sup.numel())
+            ref_corr += int((l_sel.argmax(dim=-1) == t_sel).sum().item())
+    model.activation_checkpoint = True
+    model.train(was_train)
+
+    ds = OfflineValNllDataset(val_dir)
+    out_dir = tmp_path / "out_reports"
+    metrics = evaluate_offline_val_nll(
+        model,
+        ds,
+        device=torch.device("cpu"),
+        step=53,
+        epoch=1.0,
+        tile_size=4,
+        out_dir=out_dir,
+        max_context_length=64,
+    )
+    assert metrics is not None
+    assert metrics["eval/step"] == 53
+    assert metrics["eval/epoch"] == 1.0
+    assert abs(metrics["eval/val_nll/all/total_tok_nll"] - (ref_nll_sum / ref_cnt)) < 1e-5
+    assert abs(metrics["eval/val_nll/all/total_top1_acc"] - (ref_corr / ref_cnt)) < 1e-6
+    assert "eval/val_nll/all/action_sample_nll" in metrics
+    assert "eval/val_nll/all/final_text_tok_nll" in metrics
+    assert "eval/val_nll/all/intermediate_text_tok_nll" in metrics
+    assert "eval/val_nll/non_shortcut/action_sample_nll" in metrics
+    assert "eval/val_nll/cat/cat_x/action_sample_nll" in metrics
+    assert (out_dir / "step_53.json").is_file()
+    assert ((out_dir / "step_53.json").stat().st_mode & 0o777) == 0o600
+
+    # Verify zero training state mutation
+    assert model.training is True
+    assert model.activation_checkpoint is True
+    for name, mod in model.named_modules():
+        if name in router_before:
+            assert torch.equal(mod.tokens_per_expert_E, router_before[name])

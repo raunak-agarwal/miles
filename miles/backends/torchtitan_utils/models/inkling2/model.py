@@ -456,7 +456,13 @@ class Fp32OutLinear(Module):
     def reset_parameters(self) -> None:
         nn.init.normal_(self.weight, std=self.weight.shape[1] ** -0.5)
 
-    def forward(self, x: torch.Tensor, *, tiled_sft_spec: tuple | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        tiled_sft_spec: tuple | None = None,
+        tiled_eval_spec: tuple | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         if tiled_sft_spec is not None:
             targets, row_weights, unpadded_vocab_size, softcap, tile_size, temperature = tiled_sft_spec
             return _TiledSoftcappedNLL.apply(
@@ -469,6 +475,30 @@ class Fp32OutLinear(Module):
                 tile_size,
                 temperature,
             )
+        if tiled_eval_spec is not None:
+            targets, unpadded_vocab_size, softcap, tile_size = tiled_eval_spec
+            h2d = x.reshape(-1, x.shape[-1])
+            n_sup = int(h2d.shape[0])
+            if n_sup == 0:
+                return (
+                    torch.empty((0,), device=h2d.device, dtype=torch.float32),
+                    torch.empty((0,), device=h2d.device, dtype=torch.bool),
+                )
+            w = self.weight.to(h2d.dtype)
+            nll_chunks: list[torch.Tensor] = []
+            corr_chunks: list[torch.Tensor] = []
+            for start in range(0, n_sup, tile_size):
+                end = min(start + tile_size, n_sup)
+                h_c = h2d[start:end]
+                if h_c.is_cuda:
+                    raw_logits = _Fp32OutMatmul.apply(h_c, w)[..., :unpadded_vocab_size]
+                else:
+                    raw_logits = torch.nn.functional.linear(h_c.float(), w.float())[..., :unpadded_vocab_size]
+                logits = softcap * torch.tanh(raw_logits / softcap) if softcap else raw_logits
+                tgt_c = targets[start:end]
+                nll_chunks.append(torch.nn.functional.cross_entropy(logits, tgt_c, reduction="none"))
+                corr_chunks.append(logits.argmax(dim=-1) == tgt_c)
+            return torch.cat(nll_chunks, dim=0), torch.cat(corr_chunks, dim=0)
         if not x.is_cuda:
             return torch.nn.functional.linear(x.float(), self.weight.to(x.dtype).float())
         return _Fp32OutMatmul.apply(x.reshape(-1, x.shape[-1]), self.weight.to(x.dtype)).view(*x.shape[:-1], -1)

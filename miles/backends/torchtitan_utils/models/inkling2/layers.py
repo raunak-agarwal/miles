@@ -611,7 +611,8 @@ def _flex_branch(
     scale: float,
     kernel_options: dict | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    out, aux = _compiled_flex()(
+    flex_fn = _compiled_flex() if q_THD.is_cuda else flex_attention
+    out, aux = flex_fn(
         q_THD.permute(1, 0, 2).unsqueeze(0),
         k_TKD.permute(1, 0, 2).unsqueeze(0),
         v_TKD.permute(1, 0, 2).unsqueeze(0),

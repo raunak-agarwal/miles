@@ -295,6 +295,39 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         future, checkpointer.save_future = checkpointer.save_future, None
         return PendingSave(futures=[future], publish=lambda: None)
 
+    def eval_offline_val_nll(self, rollout_id: int, *, step: int, epoch: float) -> dict[str, float | int] | None:
+        val_dir = getattr(self.args.backend, "titan_val_nll_dir", None)
+        if not val_dir:
+            return None
+        from pathlib import Path
+
+        from miles.backends.torchtitan_utils.offline_val_nll import OfflineValNllDataset, evaluate_offline_val_nll
+
+        cache = getattr(self, "_offline_val_nll_dataset", None)
+        if cache is None or str(cache.val_dir) != str(val_dir):
+            cache = OfflineValNllDataset(Path(val_dir))
+            self._offline_val_nll_dataset = cache
+        out_dir_raw = getattr(self.args.backend, "titan_val_nll_out_dir", None)
+        if out_dir_raw:
+            out_dir = Path(out_dir_raw)
+        elif self.args.backend.save:
+            out_dir = Path(self.args.backend.save).resolve().parent / "val_nll"
+        else:
+            out_dir = None
+        tile_size = int(getattr(self.args.backend, "titan_val_nll_tile_size", 1024) or 1024)
+        return evaluate_offline_val_nll(
+            self.model_parts[0],
+            cache,
+            device=self.trainer.device,
+            step=step,
+            epoch=epoch,
+            tile_size=tile_size,
+            out_dir=out_dir,
+            max_context_length=self.trainer.config.training.max_context_length,
+            parallelism=self.trainer.parallelism,
+            reshard_fn=self.trainer._reshard_kept_params,
+        )
+
 
 def _row_norm_targets_path(folder: str, rank: int) -> str:
     return os.path.join(folder, f"row_norm_targets_rank{rank}.pt")
