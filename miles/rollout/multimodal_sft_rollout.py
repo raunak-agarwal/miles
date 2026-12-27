@@ -364,8 +364,8 @@ class _PretokenizedSidecar:
         accepted = set(manifest.get("accepted_tokenizer_sha256s") or [])
         if manifest.get("tokenizer_sha256"):
             accepted.add(manifest["tokenizer_sha256"])
-        if manifest.get("paired_set_sha256") is not None and expected_tokenizer_sha256 is None:
-            raise ValueError(f"Paired tokcache {manifest_path} requires a verifiable runtime tokenizer_sha256")
+        if accepted and expected_tokenizer_sha256 is None:
+            raise ValueError(f"Tokcache {manifest_path} requires a verifiable runtime tokenizer_sha256")
         if expected_tokenizer_sha256 is not None and expected_tokenizer_sha256 not in accepted:
             raise ValueError(
                 f"Tokcache tokenizer_sha256 mismatch for {manifest_path}: "
@@ -374,13 +374,15 @@ class _PretokenizedSidecar:
         npz_path = manifest_path.parent / manifest["npz_file"]
         if not npz_path.is_file():
             raise FileNotFoundError(f"Missing tokcache binary payload: {npz_path}")
-        if expected_npz_sha := manifest.get("npz_sha256"):
-            h = hashlib.sha256()
-            with npz_path.open("rb") as f:
-                for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                    h.update(chunk)
-            if h.hexdigest() != expected_npz_sha:
-                raise ValueError(f"Tokcache NPZ sha256 mismatch for {npz_path}")
+        expected_npz_sha = manifest.get("npz_sha256")
+        if not expected_npz_sha:
+            raise ValueError(f"Tokcache {manifest_path} is missing required npz_sha256")
+        h = hashlib.sha256()
+        with npz_path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        if h.hexdigest() != expected_npz_sha:
+            raise ValueError(f"Tokcache NPZ sha256 mismatch for {npz_path}")
         self.manifest = manifest
         self.rows: dict[str, dict[str, Any]] = manifest["rows"]
         with np.load(npz_path, allow_pickle=False) as data:
@@ -440,9 +442,9 @@ class _PretokenizedSidecar:
             return None
         if resp_len < 1 or resp_len > len(t_slice):
             return None
-        if expected_payload_sha := entry.get("payload_sha256"):
-            if _tokcache_payload_sha256(t_slice, m_slice, resp_len) != expected_payload_sha:
-                return None
+        expected_payload_sha = entry.get("payload_sha256")
+        if not expected_payload_sha or _tokcache_payload_sha256(t_slice, m_slice, resp_len) != expected_payload_sha:
+            return None
         trained_from = len(m_slice) - resp_len
         if np.any(m_slice[:trained_from] != 0):
             return None
@@ -567,23 +569,49 @@ class MultimodalSftRollout(BaseRolloutFn):
 
         # The data source already wrote each row's media to shared paths, or under --inline-media to data URLs.
         media = collect_media_refs(messages, None, inline=self.args.inline_media)
+        if media:
+            self._validate_media_enabled(media)
         media_ends: dict[str, list[int]] = {}
 
         cached = None
         row_id = metadata.get("tokcache_row_id")
-        if row_id is not None and not self.args.inline_media:
+        launch_kwargs = self.args.apply_chat_template_kwargs or {}
+        extra_launch_kwargs = {k: v for k, v in launch_kwargs.items() if k != "reasoning_effort"}
+        effective_effort = row_effort if row_effort is not None else launch_kwargs.get("reasoning_effort")
+        if row_id is not None and not self.args.inline_media and not extra_launch_kwargs:
             sidecar = self._get_sidecar(metadata)
             if sidecar is not None:
                 cached = sidecar.lookup(
                     row_id=str(row_id),
                     messages=sample.prompt,
                     tools=metadata.get("tools"),
-                    reasoning_effort=row_effort,
+                    reasoning_effort=effective_effort,
                     paired_set_sha256=metadata.get("paired_set_sha256"),
+                )
+            elif metadata.get("paired_set_sha256") is not None and metadata.get("tokcache_manifest"):
+                raise RuntimeError(
+                    f"Frozen paired export row {row_id!r} requires verified tokcache manifest "
+                    f"{metadata.get('tokcache_manifest')!r}, which failed validation"
                 )
 
         if cached is not None:
             tokens, mask, cached_resp_len = cached
+            if media:
+                for kind, modality in (("images", "image"), ("videos", "video")):
+                    paths = media.get(kind)
+                    if not paths:
+                        continue
+                    ph_id = self._cached_placeholder_token_id(modality)
+                    if ph_id is None:
+                        continue
+                    ph_positions = [i for i, tid in enumerate(tokens) if tid == ph_id]
+                    if len(ph_positions) < len(paths):
+                        raise ValueError(
+                            f"Tokcache hit for {row_id!r} has {len(ph_positions)} {modality} placeholder token(s) "
+                            f"for {len(paths)} media ref(s)"
+                        )
+                    if any(mask[i] != 0 for i in ph_positions):
+                        raise ValueError(f"Tokcache hit for {row_id!r} has trained {modality} placeholder token(s)")
             self._tokcache_hits += 1
             max_seq_len = lower_limit(self.args.max_seq_len, sample.max_seq_len)
             if max_seq_len is not None and len(tokens) > max_seq_len:
@@ -595,6 +623,16 @@ class MultimodalSftRollout(BaseRolloutFn):
                 # Fall back to runtime expansion when truncation requires exact per-media boundaries.
                 cached = None
                 self._tokcache_hits -= 1
+        elif (
+            row_id is not None
+            and not self.args.inline_media
+            and not extra_launch_kwargs
+            and metadata.get("paired_set_sha256") is not None
+            and metadata.get("tokcache_manifest")
+        ):
+            raise RuntimeError(
+                f"Frozen paired export row {row_id!r} missed verified tokcache lookup; refusing silent runtime fallback"
+            )
 
         if cached is None:
             self._tokcache_misses += 1
@@ -631,11 +669,26 @@ class MultimodalSftRollout(BaseRolloutFn):
                 raise ValueError(f"Invalid SFT sample weight: {row_weight!r}")
             sample.train_metadata = {**(sample.train_metadata or {}), "sample_weight": weight_val}
 
-    def _expander_for(self, media: Mapping[str, list[str]]) -> MediaExpander:
+    def _cached_placeholder_token_id(self, modality: str) -> int | None:
+        if self.expander is not None:
+            return self.expander.known_token_id(modality)
+        tok = self.tito.tokenizer
+        unk_id = getattr(tok, "unk_token_id", None)
+        candidates = ("<image>", "<|image_pad|>", "<image_soft_token>") if modality == "image" else ("<video>", "<|video_pad|>")
+        for token_str in candidates:
+            tid = tok.convert_tokens_to_ids(token_str)
+            if isinstance(tid, int) and tid >= 0 and tid != unk_id:
+                return tid
+        return None
+
+    def _validate_media_enabled(self, media: Mapping[str, list[str]]) -> None:
         if self.processor_args is None:
             raise ValueError("an episode with media needs --multimodal-token-space-processing")
         if other := set(media) - {"images", "videos"}:
             raise ValueError(f"multimodal SFT takes images and clips only, not {sorted(other)}")
+
+    def _expander_for(self, media: Mapping[str, list[str]]) -> MediaExpander:
+        self._validate_media_enabled(media)
         if self.expander is None:
             self.expander = MediaExpander(self.processor_args)
         return self.expander

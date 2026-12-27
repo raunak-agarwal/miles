@@ -71,6 +71,19 @@ def test_export_rejects_a_destination_inside_the_source(tmp_path):
         hf_export.save_hf_checkpoint(None, hf_checkpoint=str(source), path=str(source))
 
 
+def test_export_refuses_to_overwrite_non_hf_checkpoint_dir(tmp_path, monkeypatch):
+    from miles.backends.torchtitan_utils import hf_export
+
+    source, out = tmp_path / "source", tmp_path / "run_root"
+    _write_source_checkpoint(source)
+    (out / "torchtitan").mkdir(parents=True)
+    monkeypatch.setattr(hf_export, "dist", SimpleNamespace(get_rank=lambda: 0))
+
+    with pytest.raises(ValueError, match="non-HF checkpoint entries"):
+        hf_export.save_hf_checkpoint(None, hf_checkpoint=str(source), path=str(out))
+    assert (out / "torchtitan").is_dir()
+
+
 def test_failed_write_still_consumes_all_collective_weights(tmp_path, monkeypatch):
     from miles.backends.torchtitan_utils import hf_export
     from miles.utils.distributed_utils import RanksFailedError

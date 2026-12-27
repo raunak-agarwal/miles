@@ -21,6 +21,22 @@ logger = logging.getLogger(__name__)
 _SHARD_BYTES = 4 << 30
 
 
+def _validate_export_target(target: Path) -> None:
+    if not target.exists():
+        return
+    if not target.is_dir():
+        raise ValueError(f"HF export target {target} exists and is not a directory")
+    # Refuse to wipe a training-checkpoint root (e.g. --save-hf accidentally pointing at --save).
+    forbidden = {"torchtitan", "rollout", "published_weight_version"}
+    existing = {p.name for p in target.iterdir()}
+    bad = sorted((existing & forbidden) | {n for n in existing if n.startswith("step-")})
+    if bad:
+        raise ValueError(
+            f"Refusing to overwrite {target}: contains non-HF checkpoint entries {bad}; "
+            "use a dedicated --save-hf directory separate from --save"
+        )
+
+
 def save_hf_checkpoint(trainer, *, hf_checkpoint: str, path: str) -> None:
     """Collective: every rank gathers the weights, rank 0 writes a complete checkpoint to ``path``.
 
@@ -31,6 +47,7 @@ def save_hf_checkpoint(trainer, *, hf_checkpoint: str, path: str) -> None:
     source = Path(hf_checkpoint).resolve()
     if target.is_relative_to(source) or source.is_relative_to(target):
         raise ValueError("HF export directory must be outside the source checkpoint and must not be an ancestor of it")
+    _validate_export_target(target)
     weights = hf_weights(trainer, complete_across_pp=True)
     with agree_on_failure_context(context="HF checkpoint export"):
         try:
@@ -43,7 +60,11 @@ def save_hf_checkpoint(trainer, *, hf_checkpoint: str, path: str) -> None:
 
 def _write_hf_checkpoint(weights: Iterator[tuple[str, torch.Tensor]], *, hf_checkpoint: str, path: str) -> None:
     target = Path(path).resolve()
+    _validate_export_target(target)
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Clean stale staging/backup dirs left by crashed earlier exports of this target.
+    for stale in target.parent.glob(f".{target.name}.tmp.*"):
+        shutil.rmtree(stale, ignore_errors=True)
     staging = target.parent / f".{target.name}.tmp.{os.getpid()}"
     if staging.exists():
         shutil.rmtree(staging)

@@ -309,7 +309,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
             align=self.align_token_side_channel,
         )
         data_iterator = data_iterators[0]
-        if self.args.loss_type == "sft_loss":
+        if getattr(self.args, "loss_type", None) == "sft_loss":
             # SFT loss computes NLL directly against ground-truth tokens and does not use
             # ref_log_probs, old actor log_probs, or RL advantages.
             return data_iterator, num_microbatches

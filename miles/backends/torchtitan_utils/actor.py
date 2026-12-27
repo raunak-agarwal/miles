@@ -10,6 +10,7 @@ import torch.distributed as dist
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
 from miles.backends.torchtitan_utils import compat
 from miles.backends.torchtitan_utils.args_namespace import TorchtitanArgsNamespace
+from miles.backends.torchtitan_utils.checkpoint_paths import latest_torchtitan_step_dir
 from miles.backends.torchtitan_utils.compile_warmup import warmup_shard
 from miles.backends.torchtitan_utils.config import build_trainer_config
 from miles.backends.torchtitan_utils.hf_export import save_hf_checkpoint
@@ -127,6 +128,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
             load=args.backend.load,
             model_parts=self.model_parts,
             device=self.trainer.device,
+            require_row_norm_targets=bool(getattr(args.backend, "titan_row_norm_projection", False)),
         )
         self._maybe_attach_vision_tower(self.model_parts, args.hf_checkpoint, device=self.trainer.device)
         iteration = None
@@ -189,11 +191,12 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         logger.info("Attached frozen Inkling2 vision tower on %s", device)
 
     def _move_vision_towers(self, model_parts, *, to_host: bool) -> None:
+        towers = [part.__dict__.get("vision_tower") for part in model_parts if part.__dict__.get("vision_tower") is not None]
+        if not towers:
+            return
         target = torch.device("cpu") if to_host else current_platform.current_device()
-        for part in model_parts:
-            tower = part.__dict__.get("vision_tower")
-            if tower is not None:
-                tower.to(target)
+        for tower in towers:
+            tower.to(target)
 
     def _move_train_state(self, *, to_host: bool) -> None:
         self._move_vision_towers(self.model_parts, to_host=to_host)
@@ -283,7 +286,9 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         folder = os.path.join(save_root, os.path.relpath(checkpointer.folder, self.args.backend.save))
         with _checkpointer_folder(checkpointer, folder):
             self.trainer.engine.save_checkpoint(last_step=not self.args.backend.async_save)
-        _save_row_norm_targets(self.model_parts, folder=folder)
+        model_parts = getattr(self, "model_parts", None)
+        if model_parts is not None:
+            _save_row_norm_targets(model_parts, folder=folder)
         if checkpointer.save_future is None:
             return None
         # else torchtitan's next save re-raises a failure finalize_save already reported
@@ -310,34 +315,68 @@ def _save_row_norm_targets(model_parts, *, folder: str) -> None:
     os.replace(tmp, dst)
 
 
-def _restore_row_norm_targets(model_parts, *, folder: str, device: torch.device) -> None:
+def _restore_row_norm_targets(
+    model_parts, *, folder: str, device: torch.device, required: bool = False
+) -> bool:
     rank = dist.get_rank() if dist.is_initialized() else 0
     src = _row_norm_targets_path(folder, rank)
     if not os.path.isfile(src):
-        return
+        if required:
+            raise FileNotFoundError(
+                f"Expected saved row_norm_targets file {src} when resuming with --titan-row-norm-projection"
+            )
+        return False
     payload = torch.load(src, map_location="cpu", weights_only=True)
     for part, saved in zip(model_parts, payload, strict=True):
         if hasattr(part, "_row_norm_targets") and saved:
             part._row_norm_targets = {k: v.to(device=device) for k, v in saved.items()}
+    return True
 
 
-def _load_initial_checkpoint(engine, *, load: str | None, model_parts=None, device: torch.device | None = None) -> None:
+def _resolve_row_norm_folder(load: str | None, engine) -> str | None:
+    if load:
+        step_dir = latest_torchtitan_step_dir(load, "actor")
+        if step_dir is not None:
+            return os.path.dirname(step_dir)
+        # Direct step-N or checkpoint folder fallback
+        if os.path.basename(load).startswith("step-"):
+            return os.path.dirname(load)
+        return load
+    folder = getattr(getattr(engine, "checkpointer", None), "folder", None)
+    if folder and os.path.isdir(folder):
+        has_completed = any(
+            name.startswith("step-") and os.path.isfile(os.path.join(folder, name, ".metadata"))
+            for name in os.listdir(folder)
+        )
+        if has_completed:
+            return folder
+    return None
+
+
+def _load_initial_checkpoint(
+    engine,
+    *,
+    load: str | None,
+    model_parts=None,
+    device: torch.device | None = None,
+    require_row_norm_targets: bool = False,
+) -> None:
+    row_norm_folder = _resolve_row_norm_folder(load, engine)
     if load is None:
-        folder = getattr(engine.checkpointer, "folder", None)
-        if folder and os.path.isdir(folder):
-            existing_steps = [name for name in os.listdir(folder) if name.startswith("step-")]
-            if existing_steps:
-                raise RuntimeError(
-                    f"Refusing to start a fresh run with --load=None when existing DCP checkpoints "
-                    f"({sorted(existing_steps)[:3]}) already exist under {folder}; pass --load or use a fresh --save dir"
-                )
         engine.load_checkpoint()
-        return
-    # empty folder: torchtitan loads the step --load names, not the newest step under --save
-    with tempfile.TemporaryDirectory() as empty_folder, _checkpointer_folder(engine.checkpointer, empty_folder):
-        engine.load_checkpoint()
-    if model_parts is not None and device is not None:
-        _restore_row_norm_targets(model_parts, folder=os.path.dirname(load) if os.path.basename(load).startswith("step-") else load, device=device)
+    else:
+        # empty folder: torchtitan loads the step --load names, not the newest step under --save
+        with tempfile.TemporaryDirectory() as empty_folder, _checkpointer_folder(engine.checkpointer, empty_folder):
+            engine.load_checkpoint()
+    if model_parts is not None and device is not None and row_norm_folder is not None:
+        # Only enforce required=True when a resumed step actually exists on disk.
+        step_exists = any(
+            name.startswith("step-") and os.path.isfile(os.path.join(row_norm_folder, name, ".metadata"))
+            for name in (os.listdir(row_norm_folder) if os.path.isdir(row_norm_folder) else ())
+        )
+        _restore_row_norm_targets(
+            model_parts, folder=row_norm_folder, device=device, required=require_row_norm_targets and step_exists
+        )
 
 
 @contextmanager

@@ -85,10 +85,19 @@ def validate_torchtitan_args(args) -> None:
             "rotary embeddings for the former, and a prompt-plus-response beyond them asserts "
             "inside the rope kernel"
         )
-    if args.save_hf is not None and args.save is None:
+    save_hf = getattr(args, "save_hf", None)
+    save = getattr(args, "save", None)
+    if save_hf is not None and save is None:
         raise ValueError(
             "--save-hf requires --save on the torchtitan backend (HF export runs inside save_model when --save is set)"
         )
+    if save_hf is not None and save is not None and "{rollout_id}" not in str(save_hf):
+        from pathlib import Path
+
+        save_hf_p = Path(str(save_hf)).resolve()
+        save_p = Path(str(save)).resolve()
+        if save_hf_p == save_p or save_p.is_relative_to(save_hf_p):
+            raise ValueError("--save-hf must not equal or be an ancestor of --save")
 
     if args.titan_fsdp_reduce_dtype not in _FSDP_REDUCE_DTYPES:
         raise ValueError(

@@ -139,6 +139,16 @@ def test_an_async_save_of_lora_adapters_is_refused(monkeypatch):
     validate_torchtitan_args(_args(async_save=True))
 
 
+def test_save_hf_cannot_equal_or_enclose_save_dir(monkeypatch, tmp_path):
+    monkeypatch.setattr(torch, "__version__", "2.14.0")
+    save_dir = tmp_path / "run" / "dcp"
+    with pytest.raises(ValueError, match="--save-hf"):
+        validate_torchtitan_args(_args(save=str(save_dir), save_hf=str(save_dir)))
+    with pytest.raises(ValueError, match="--save-hf"):
+        validate_torchtitan_args(_args(save=str(save_dir), save_hf=str(tmp_path / "run")))
+    validate_torchtitan_args(_args(save=str(save_dir), save_hf=str(tmp_path / "run" / "hf" / "step_{rollout_id}")))
+
+
 _PLATFORM_FACTS = (
     "dynamic_shapes",
     "compile_backend",

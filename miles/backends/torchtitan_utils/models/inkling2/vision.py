@@ -138,8 +138,8 @@ class Inkling2ImageProcessor:
 
 
 def _renormalize(x: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
-    rgb = x * std.to(x.dtype) + mean.to(x.dtype)
-    return 2.0 * rgb - 1.0
+    rgb = x.float() * std.float() + mean.float()
+    return (2.0 * rgb - 1.0).to(x.dtype)
 
 
 def _position_embeddings(

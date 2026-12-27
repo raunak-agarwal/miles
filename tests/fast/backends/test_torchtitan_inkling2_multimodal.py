@@ -1496,3 +1496,85 @@ def test_partial_step_padding_rows_and_tokcache_sidecar(tmp_path: Path, monkeypa
         assert s_pad.train_metadata["sample_weight"] == 0.0
         assert s_pad.train_metadata["is_padding_row"] is True
         assert s_pad.multimodal_inputs is None
+
+        # F1/F2: --multimodal-token-space-processing=False must fail even on a valid tokcache hit with media
+        args_no_mm = SimpleNamespace(**{**vars(args_base), "multimodal_token_space_processing": False})
+        s_no_mm = Sample(
+            prompt=row0["messages"],
+            metadata={
+                **row0["metadata"],
+                "tools": row0["tools"],
+                "tokcache_row_id": "row_0",
+                "tokcache_manifest": str(manifest_path),
+            },
+        )
+        r_no_mm = MultimodalSftRollout(
+            RolloutFnConstructorInput(args=args_no_mm, data_source=SimpleNamespace(get_samples=lambda n: [[s_no_mm]]))
+        )
+        with pytest.raises(ValueError, match="multimodal-token-space-processing"):
+            asyncio.run(r_no_mm._fill(s_no_mm))
+
+        # F1: missing npz_sha256 or missing payload_sha256 rejected fail-closed
+        no_npz_sha_manifest = tmp_path / "v0_no_npz_sha.tokcache.json"
+        no_npz_obj = json.loads(json.dumps(manifest_obj))
+        no_npz_obj.pop("npz_sha256", None)
+        no_npz_sha_manifest.write_text(json.dumps(no_npz_obj), encoding="utf-8")
+        with pytest.raises(ValueError, match="missing required npz_sha256"):
+            _PretokenizedSidecar(no_npz_sha_manifest, tok_sha)
+
+        no_payload_sha_manifest = tmp_path / "v0_no_payload_sha.tokcache.json"
+        no_payload_obj = json.loads(json.dumps(manifest_obj))
+        no_payload_obj["rows"]["row_0"].pop("payload_sha256", None)
+        no_payload_sha_manifest.write_text(json.dumps(no_payload_obj), encoding="utf-8")
+        sc_no_payload = _PretokenizedSidecar(no_payload_sha_manifest, tok_sha)
+        assert (
+            sc_no_payload.lookup(
+                row_id="row_0",
+                messages=row0["messages"],
+                tools=row0["tools"],
+                reasoning_effort=row0["metadata"]["reasoning_effort"],
+            )
+            is None
+        )
+
+        # F1: frozen paired export fails closed when tokcache validation fails or row misses
+        s_paired_bad = Sample(
+            prompt=row0["messages"],
+            metadata={
+                **row0["metadata"],
+                "tools": row0["tools"],
+                "paired_set_sha256": "a" * 64,
+                "tokcache_row_id": "missing_row",
+                "tokcache_manifest": str(manifest_path),
+            },
+        )
+        with pytest.raises(RuntimeError, match="missed verified tokcache lookup"):
+            asyncio.run(r_cached._fill(s_paired_bad))
+
+
+def test_inkling2_audit_guards_placeholder_blockmask_and_far_positions(tmp_path: Path):
+    """F2/F5/F11 guards: placeholder without vision tower, always-present full blocks on BlockMask,
+    and strict position validation in PackedDocs.far_layout()."""
+    from miles.backends.torchtitan_utils.models.inkling2.layers import PackedDocs
+    from miles.backends.torchtitan_utils.models.inkling2.vision import IMAGE_PLACEHOLDER_TOKEN_ID
+    from tests.fast.backends.inkling2_tiny import random_model
+
+    # F2: forward raises if image placeholder tokens appear without attached vision tower
+    _, model = random_model(tmp_path / "ckpt")
+    model.image_placeholder_token_id = 5
+    tokens = torch.tensor([[1, 2, 5, 4]], dtype=torch.long)
+    positions = torch.arange(4, dtype=torch.long)
+    with pytest.raises(RuntimeError, match="without an attached vision_tower"):
+        model(tokens, positions)
+
+    # F5: BlockMask always carries non-None full_kv_num_blocks/indices even when has_full=False
+    docs_small = PackedDocs.build(torch.arange(64, dtype=torch.long), n_floor=16, alpha=0.1)
+    bm = docs_small.block_mask(16, block_size=64)
+    assert bm.full_kv_num_blocks is not None and bm.full_kv_indices is not None
+    assert getattr(bm, "_has_full_blocks", None) is False
+
+    # F11: malformed positions rejected by far_layout()
+    with pytest.raises(ValueError, match="restart at 0 or increment by 1"):
+        PackedDocs.build(torch.tensor([0, 1, 2, 0, 0, 5], dtype=torch.long), n_floor=16, alpha=0.1).far_layout(2)
+    with pytest.raises(ValueError, match="start at 0"):
+        PackedDocs.build(torch.tensor([3, 4, 5], dtype=torch.long), n_floor=16, alpha=0.1).far_layout(2)

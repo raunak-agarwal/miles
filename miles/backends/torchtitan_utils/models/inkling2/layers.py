@@ -271,8 +271,9 @@ class RelLogitsProj(Module):
 
 @cache
 def _compiled_flex():
-    # Fail closed (fullgraph=True) so FlexAttention can never silently fall back to dense eager O(T^2) attention.
-    return torch.compile(flex_attention, dynamic=True, fullgraph=True)
+    # Fail closed (fullgraph=True) so FlexAttention can never silently fall back to dense eager O(T^2) attention,
+    # with headroom (recompile_limit=32) for mixed grad-on/off RL/eval + near/far/short-seq variants.
+    return torch.compile(flex_attention, dynamic=True, fullgraph=True, recompile_limit=32)
 
 
 def _split_global_attn_enabled() -> bool:
@@ -325,6 +326,18 @@ class PackedDocs:
             return layout
 
         length = int(self.positions.shape[0])
+        if length > 0:
+            if int(self.positions[0].item()) != 0:
+                raise ValueError(
+                    f"Inkling2 packed positions must start at 0, got {int(self.positions[0].item())}"
+                )
+            if length > 1:
+                pos_next = self.positions[1:]
+                pos_prev = self.positions[:-1]
+                if not bool(((pos_next == 0) | (pos_next == pos_prev + 1)).all().item()):
+                    raise ValueError(
+                        "Inkling2 packed positions must restart at 0 or increment by 1 within each document"
+                    )
         if length <= extent:
             layout = FarLayout(single_doc=True, extent=extent, doc_len=length, q_indices=None, kv_indices=None, docs=None)
             self._far_layouts[extent] = layout
@@ -444,11 +457,12 @@ class PackedDocs:
             kv_num_blocks, kv_indices = _pack_bool_grid(partial)
             full_kv_num_blocks, full_kv_indices = _pack_bool_grid(all_valid)
             has_full = int(full_kv_num_blocks.max().item()) > 0
+            # Always pass full-block tensors (even all-zero counts) to avoid Tensor vs NoneType dynamo recompiles.
             bm = BlockMask.from_kv_blocks(
                 kv_num_blocks,
                 kv_indices,
-                full_kv_num_blocks if has_full else None,
-                full_kv_indices if has_full else None,
+                full_kv_num_blocks,
+                full_kv_indices,
                 BLOCK_SIZE=block_size,
                 mask_mod=mask_mod,
                 seq_lengths=(length, length),

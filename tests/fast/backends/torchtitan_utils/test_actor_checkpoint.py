@@ -156,3 +156,67 @@ def test_hf_export_also_saves_a_resumable_checkpoint(titan_actor_module, tmp_pat
 
     assert exports == [{"hf_checkpoint": actor.args.hf_checkpoint, "path": str(tmp_path / "hf-7")}]
     assert checkpointer.saves == [(checkpointer.folder, True)]
+
+
+def test_load_initial_checkpoint_restores_row_norm_targets_and_enforces_required(titan_actor_module, tmp_path):
+    import torch
+
+    load_root = tmp_path / "load_root"
+    ckpt_dir = load_root / "torchtitan" / "actor" / "checkpoint"
+    (ckpt_dir / "step-5").mkdir(parents=True)
+    (ckpt_dir / "step-5" / ".metadata").touch()
+
+    save_dir = tmp_path / "save_root" / "torchtitan" / "actor" / "checkpoint"
+    checkpointer = _Checkpointer(str(save_dir), async_save=False)
+    engine = SimpleNamespace(checkpointer=checkpointer, load_checkpoint=lambda: None)
+
+    saved_part = SimpleNamespace(_row_norm_targets={"w": torch.tensor([1.5, 2.5])})
+    titan_actor_module._save_row_norm_targets([saved_part], folder=str(ckpt_dir))
+
+    restored_part = SimpleNamespace(_row_norm_targets={"w": torch.zeros(2)})
+    titan_actor_module._load_initial_checkpoint(
+        engine,
+        load=str(load_root),
+        model_parts=[restored_part],
+        device=torch.device("cpu"),
+        require_row_norm_targets=True,
+    )
+    assert torch.equal(restored_part._row_norm_targets["w"], torch.tensor([1.5, 2.5]))
+
+    # Missing sidecar on a real resumed step raises when required=True
+    (ckpt_dir / "row_norm_targets_rank0.pt").unlink()
+    with pytest.raises(FileNotFoundError, match="row_norm_targets"):
+        titan_actor_module._load_initial_checkpoint(
+            engine,
+            load=str(load_root),
+            model_parts=[restored_part],
+            device=torch.device("cpu"),
+            require_row_norm_targets=True,
+        )
+
+    # Fresh run without any completed step-* does NOT raise when required=True
+    empty_load = tmp_path / "fresh_load"
+    empty_load.mkdir()
+    titan_actor_module._load_initial_checkpoint(
+        engine,
+        load=str(empty_load),
+        model_parts=[restored_part],
+        device=torch.device("cpu"),
+        require_row_norm_targets=True,
+    )
+
+    # Documented --save auto-resume (load=None) restores sidecar from checkpointer.folder
+    (save_dir / "step-8").mkdir(parents=True)
+    (save_dir / "step-8" / ".metadata").touch()
+    titan_actor_module._save_row_norm_targets(
+        [SimpleNamespace(_row_norm_targets={"w": torch.tensor([3.0, 4.0])})], folder=str(save_dir)
+    )
+    restored_auto = SimpleNamespace(_row_norm_targets={"w": torch.zeros(2)})
+    titan_actor_module._load_initial_checkpoint(
+        engine,
+        load=None,
+        model_parts=[restored_auto],
+        device=torch.device("cpu"),
+        require_row_norm_targets=True,
+    )
+    assert torch.equal(restored_auto._row_norm_targets["w"], torch.tensor([3.0, 4.0]))

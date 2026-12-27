@@ -259,24 +259,22 @@ class _AsyncActivationOffloadPool:
         if device is None:
             return payload
         entry: _OffloadedActivation = payload
+        # Allocate on the main compute stream so freed activation blocks return to the main allocator pool
+        # instead of being stranded on h2d_stream (prevents expandable_segments fragmentation at 348k).
+        restored = torch.empty(entry.shape, dtype=entry.dtype, device=device)
+        flat_out = restored.view(-1)
         with torch.cuda.stream(self.h2d_stream):
             self.h2d_stream.wait_event(entry.d2h_ready)
-            if len(entry.chunks) == 1:
-                n = entry.valid_elems[0]
-                restored = entry.chunks[0][:n].to(device, non_blocking=True).view(entry.shape)
-            else:
-                flat_out = torch.empty(entry.shape, dtype=entry.dtype, device=device).view(-1)
-                offset = 0
-                for buf, n in zip(entry.chunks, entry.valid_elems, strict=True):
-                    flat_out[offset : offset + n].copy_(buf[:n], non_blocking=True)
-                    offset += n
-                restored = flat_out.view(entry.shape)
+            offset = 0
+            for buf, n in zip(entry.chunks, entry.valid_elems, strict=True):
+                flat_out[offset : offset + n].copy_(buf[:n], non_blocking=True)
+                offset += n
+            restored.record_stream(self.h2d_stream)
             h2d_done = self.h2d_stream.record_event()
         entry.last_h2d_done = h2d_done
         entry._recycle_state[0] = h2d_done
         consumer = torch.cuda.current_stream(device)
         consumer.wait_event(h2d_done)
-        restored.record_stream(consumer)
         return restored
 _ROW_NORM_PARAM = re.compile(
     r"(?:^tok_embeddings\.weight|^lm_head\.weight"
@@ -577,7 +575,7 @@ class Inkling2Block(Module):
             for chunk in chunks:
                 if prev_anchor is not None:
                     chunk = _ChainOrder.apply(chunk, prev_anchor)
-                out = checkpoint(self.feed_forward, chunk, use_reentrant=False)
+                out = checkpoint(self.feed_forward, chunk, use_reentrant=False, preserve_rng_state=False)
                 outs.append(out)
                 prev_anchor = out[:1, :1].reshape(1)
         else:
@@ -644,14 +642,16 @@ class Inkling2Block(Module):
                 else contextlib.nullcontext()
             )
             with ctx:
-                attention = checkpoint(run_attn, partial, *blocks, *bank, use_reentrant=False)
+                attention = checkpoint(run_attn, partial, *blocks, *bank, use_reentrant=False, preserve_rng_state=False)
             ctx2 = (
                 offload_pool.saved_tensors_hooks(local_dedup=local_dedup)
                 if offload_pool is not None
                 else contextlib.nullcontext()
             )
             with ctx2:
-                new_partial = checkpoint(run_mlp, partial, attention, *blocks, *bank, use_reentrant=False)
+                new_partial = checkpoint(
+                    run_mlp, partial, attention, *blocks, *bank, use_reentrant=False, preserve_rng_state=False
+                )
         else:
             if split_attn_checkpoint and torch.is_grad_enabled():
                 count = len(blocks)
@@ -665,7 +665,9 @@ class Inkling2Block(Module):
                     messages_ = None if loop_queries is None else (loop_queries, list(tensors[count:]), core_index)
                     return self._run_attn_subblock(blocks_, partial_, docs, messages_)
 
-                attention = checkpoint(run_attn, partial, *blocks, *bank, use_reentrant=False)
+                attention = checkpoint(
+                    run_attn, partial, *blocks, *bank, use_reentrant=False, preserve_rng_state=False
+                )
             else:
                 attention = self._run_attn_subblock(blocks, partial, docs, messages)
 
@@ -880,7 +882,7 @@ class Inkling2Model(Decoder):
 
         offload_ctx = offload_pool.saved_tensors_hooks() if offload_pool is not None else contextlib.nullcontext()
         with offload_ctx:
-            new_partial = checkpoint(run, partial, *blocks, *bank, use_reentrant=False)
+            new_partial = checkpoint(run, partial, *blocks, *bank, use_reentrant=False, preserve_rng_state=False)
         return next_blocks, new_partial
 
     def attach_frozen_vision_tower(
@@ -1078,6 +1080,15 @@ class Inkling2Model(Decoder):
         partial = self.embed_norm(self.tok_embeddings(tokens))
         if multimodal_train_inputs is not None or self.__dict__.get("vision_tower") is not None:
             partial = self._inject_vision_embeddings(partial, tokens, multimodal_train_inputs or {})
+        else:
+            from miles.backends.torchtitan_utils.models.inkling2.vision import IMAGE_PLACEHOLDER_TOKEN_ID
+
+            img_tok = getattr(self, "image_placeholder_token_id", IMAGE_PLACEHOLDER_TOKEN_ID)
+            if self.config.vocab_size > img_tok and bool((tokens == img_tok).any().item()):
+                raise RuntimeError(
+                    "Inkling2Model received image placeholder tokens without an attached vision_tower; "
+                    "enable --multimodal-token-space-processing."
+                )
         blocks: list[torch.Tensor] = []
         layers = list(self.layers.values())
         for layer in layers[: self.core.start]:

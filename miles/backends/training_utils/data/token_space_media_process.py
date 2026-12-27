@@ -23,6 +23,7 @@ import functools
 import json
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -189,6 +190,24 @@ class TrainerProcessor(NamedTuple):
     image_device: str | None
 
 
+def _is_inkling2_checkpoint_dir_no_torchtitan(model_path: str | Path | None) -> bool:
+    """Detect Inkling-2-Mini checkpoints via config.json without importing torchtitan."""
+    if not model_path:
+        return False
+    cfg_path = Path(model_path) / "config.json"
+    if not cfg_path.is_file():
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    mtype = cfg.get("model_type")
+    if mtype in ("inkling2", "inkling2_loop"):
+        return True
+    text_cfg = cfg.get("text_config")
+    return isinstance(text_cfg, dict) and text_cfg.get("model_type") in ("inkling2", "inkling2_loop")
+
+
 def build_trainer_processor(
     rollout_engine_args: RolloutEngineProcessorArgs,
     *,
@@ -196,14 +215,12 @@ def build_trainer_processor(
     mm_io_worker_num: int,
     device: torch.device,
 ) -> TrainerProcessor:
-    from miles.backends.torchtitan_utils.models.inkling2.vision import (
-        IMAGE_PLACEHOLDER_TOKEN,
-        IMAGE_PLACEHOLDER_TOKEN_ID,
-        Inkling2TokenSpaceCore,
-        is_inkling2_checkpoint_dir,
-    )
-
-    if is_inkling2_checkpoint_dir(rollout_engine_args.model_path):
+    if _is_inkling2_checkpoint_dir_no_torchtitan(rollout_engine_args.model_path):
+        from miles.backends.torchtitan_utils.models.inkling2.vision import (
+            IMAGE_PLACEHOLDER_TOKEN,
+            IMAGE_PLACEHOLDER_TOKEN_ID,
+            Inkling2TokenSpaceCore,
+        )
         from miles.utils.processing_utils import load_tokenizer
 
         tokenizer = load_tokenizer(rollout_engine_args.tokenizer_path, trust_remote_code=True)
