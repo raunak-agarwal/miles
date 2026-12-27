@@ -1689,15 +1689,19 @@ def test_offline_val_nll_in_trainer_exact_parity_and_no_state_mutation(tmp_path:
     assert metrics is not None
     assert metrics["eval/step"] == 53
     assert metrics["eval/epoch"] == 1.0
-    assert abs(metrics["eval/val_nll/all/total_tok_nll"] - (ref_nll_sum / ref_cnt)) < 1e-5
-    assert abs(metrics["eval/val_nll/all/total_top1_acc"] - (ref_corr / ref_cnt)) < 1e-6
-    assert "eval/val_nll/all/action_sample_nll" in metrics
-    assert "eval/val_nll/all/final_text_tok_nll" in metrics
-    assert "eval/val_nll/all/intermediate_text_tok_nll" in metrics
-    assert "eval/val_nll/non_shortcut/action_sample_nll" in metrics
-    assert "eval/val_nll/cat/cat_x/action_sample_nll" in metrics
+    assert "eval/val_nll/action_sample_nll" in metrics
+    assert "eval/val_nll/action_top1_acc" in metrics
+    assert "eval/val_nll/total_sample_nll" in metrics
+    assert "eval/val_nll/tool_call_tok_nll" in metrics
+    assert "eval/val_nll/final_text_tok_nll" in metrics
+    assert "eval/val_nll/reasoning_tok_nll" in metrics
+    assert "eval/val_nll/non_shortcut_action_sample_nll" in metrics
+    assert "eval/val_nll/cat/cat_x" in metrics
     assert (out_dir / "step_53.json").is_file()
     assert ((out_dir / "step_53.json").stat().st_mode & 0o777) == 0o600
+    saved_report = json.loads((out_dir / "step_53.json").read_text(encoding="utf-8"))
+    assert abs(saved_report["all"]["total"]["tok_nll"] - (ref_nll_sum / ref_cnt)) < 1e-5
+    assert abs(saved_report["all"]["total"]["top1_acc"] - (ref_corr / ref_cnt)) < 1e-6
 
     # Verify zero training state mutation
     assert model.training is True

@@ -91,26 +91,23 @@ def flatten_val_nll_wandb_metrics(
         "eval/epoch": float(epoch),
         "eval/val_nll/wall_sec": float(wall_sec),
     }
-    for sname in ("all", "non_shortcut"):
-        sdata = summary.get(sname) or {}
-        for bkey in _BUCKETS:
-            b = sdata.get(bkey) or {}
-            for mname in ("sample_nll", "tok_nll", "top1_acc"):
-                val = b.get(mname)
-                if val is not None and math.isfinite(float(val)):
-                    metrics[f"eval/val_nll/{sname}/{bkey}_{mname}"] = float(val)
+
+    def _put(key: str, val: Any) -> None:
+        if val is not None and math.isfinite(float(val)):
+            metrics[key] = float(val)
+
+    all_s = summary.get("all") or {}
+    ns_s = summary.get("non_shortcut") or {}
+    _put("eval/val_nll/action_sample_nll", (all_s.get("action") or {}).get("sample_nll"))
+    _put("eval/val_nll/action_top1_acc", (all_s.get("action") or {}).get("top1_acc"))
+    _put("eval/val_nll/total_sample_nll", (all_s.get("total") or {}).get("sample_nll"))
+    _put("eval/val_nll/tool_call_tok_nll", (all_s.get("tool_call") or {}).get("tok_nll"))
+    _put("eval/val_nll/final_text_tok_nll", (all_s.get("final_text") or {}).get("tok_nll"))
+    _put("eval/val_nll/reasoning_tok_nll", (all_s.get("reasoning") or {}).get("tok_nll"))
+    _put("eval/val_nll/non_shortcut_action_sample_nll", (ns_s.get("action") or {}).get("sample_nll"))
+
     for cat, cdata in (summary.get("by_category") or {}).items():
-        for bkey, mnames in (
-            ("action", ("sample_nll", "tok_nll", "top1_acc")),
-            ("tool_call", ("tok_nll",)),
-            ("final_text", ("tok_nll",)),
-            ("reasoning", ("tok_nll",)),
-        ):
-            b = cdata.get(bkey) or {}
-            for mname in mnames:
-                val = b.get(mname)
-                if val is not None and math.isfinite(float(val)):
-                    metrics[f"eval/val_nll/cat/{cat}/{bkey}_{mname}"] = float(val)
+        _put(f"eval/val_nll/cat/{cat}", (cdata.get("action") or {}).get("sample_nll"))
     return metrics
 
 
@@ -176,6 +173,11 @@ def evaluate_offline_val_nll(
     local_rows: list[dict[str, Any]] = []
 
     t0 = time.monotonic()
+    if device.type == "cuda":
+        import gc
+
+        gc.collect()
+        torch.cuda.empty_cache()
     model.eval()
     if hasattr(model, "activation_checkpoint"):
         model.activation_checkpoint = False
