@@ -93,6 +93,8 @@ class Fp32OutLinear(Module):
         nn.init.normal_(self.weight, std=self.weight.shape[1] ** -0.5)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not x.is_cuda:
+            return torch.nn.functional.linear(x.float(), self.weight.to(x.dtype).float())
         return _Fp32OutMatmul.apply(x.reshape(-1, x.shape[-1]), self.weight.to(x.dtype)).view(*x.shape[:-1], -1)
 
 
@@ -303,6 +305,50 @@ class Inkling2Model(Decoder):
         new_partial, *appended = checkpoint(run, partial, *blocks, *bank, use_reentrant=False)
         return [*blocks, *appended], new_partial
 
+    def attach_frozen_vision_tower(self, vision_tower: nn.Module) -> None:
+        """Keep the frozen vision tower outside ``_modules`` so FSDP, optimizers, DCP checkpoints,
+        row-norm projection and HF weight sync never see it (``--save-hf`` copies ``model.visual.*``
+        untouched from the source checkpoint)."""
+        self.__dict__["vision_tower"] = vision_tower.requires_grad_(False).eval()
+
+    def _inject_vision_embeddings(
+        self,
+        partial: torch.Tensor,
+        tokens: torch.Tensor,
+        multimodal_train_inputs: dict[str, torch.Tensor],
+    ) -> torch.Tensor:
+        patches = multimodal_train_inputs.get("vision_patches_bthwc")
+        if patches is None or patches.numel() == 0:
+            return partial
+        vision_tower = self.__dict__.get("vision_tower")
+        if vision_tower is None:
+            raise RuntimeError(
+                "Inkling2Model received multimodal_train_inputs but no frozen vision_tower is attached; "
+                "enable --multimodal-token-space-processing or call attach_frozen_vision_tower()."
+            )
+        grid_thw = multimodal_train_inputs["vision_grid_thw"]
+        positions = multimodal_train_inputs["mm_image_positions"].to(device=partial.device, dtype=torch.long)
+        if next(vision_tower.parameters()).device != partial.device:
+            vision_tower.to(device=partial.device)
+        with torch.no_grad():
+            image_embeds = vision_tower(
+                patches.to(device=partial.device, dtype=torch.bfloat16),
+                grid_thw.detach().cpu(),
+            )
+        if image_embeds.shape[0] != positions.numel():
+            raise ValueError(
+                f"Inkling2 vision tower emitted {image_embeds.shape[0]} rows for {positions.numel()} image positions"
+            )
+        if positions.numel() == 0:
+            return partial
+        if positions.min().item() < 0 or positions.max().item() >= partial.shape[0]:
+            raise ValueError(
+                f"Inkling2 mm_image_positions out of bounds for sequence length {partial.shape[0]}"
+            )
+        # Like the serving engine and Megatron Inkling2GPTModel, image rows take the raw vision
+        # output without embed_norm; out-of-place index_put keeps text-token autograd intact.
+        return partial.index_put((positions,), image_embeds.to(dtype=partial.dtype))
+
     def forward(
         self,
         tokens: torch.Tensor,
@@ -311,10 +357,13 @@ class Inkling2Model(Decoder):
         *,
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
+        multimodal_train_inputs: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         assert positions is not None and positions.ndim == 1, "Inkling2 trains on one packed sequence"
         docs = PackedDocs.build(positions, n_floor=self.log_scaling_n_floor, alpha=self.log_scaling_alpha)
         partial = self.embed_norm(self.tok_embeddings(tokens))
+        if multimodal_train_inputs:
+            partial = self._inject_vision_embeddings(partial, tokens, multimodal_train_inputs)
         blocks: list[torch.Tensor] = []
         layers = list(self.layers.values())
         for layer in layers[: self.core.start]:

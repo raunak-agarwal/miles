@@ -196,6 +196,22 @@ def build_trainer_processor(
     mm_io_worker_num: int,
     device: torch.device,
 ) -> TrainerProcessor:
+    from miles.backends.torchtitan_utils.models.inkling2.vision import (
+        IMAGE_PLACEHOLDER_TOKEN,
+        IMAGE_PLACEHOLDER_TOKEN_ID,
+        Inkling2TokenSpaceCore,
+        is_inkling2_checkpoint_dir,
+    )
+
+    if is_inkling2_checkpoint_dir(rollout_engine_args.model_path):
+        from miles.utils.processing_utils import load_tokenizer
+
+        tokenizer = load_tokenizer(rollout_engine_args.tokenizer_path, trust_remote_code=True)
+        image_token_id = tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER_TOKEN)
+        if image_token_id is None or image_token_id == getattr(tokenizer, "unk_token_id", None):
+            image_token_id = IMAGE_PLACEHOLDER_TOKEN_ID
+        return TrainerProcessor(core=Inkling2TokenSpaceCore(image_token_id=int(image_token_id)), image_device=None)
+
     # Deferred: only SGLang builds with the token-space processor provide these modules.
     from sglang.srt.hf_transformers import get_config, get_processor
     from sglang.srt.multimodal.cache import DiskPreprocessCache

@@ -90,14 +90,18 @@ def engine_args(model_path):
     return _engine_args(model_path)
 
 
-@pytest.fixture(scope="module")
-def trainer_processor(engine_args):
+def _trainer_processor(engine_args):
     """The trainer's copy of the engines' token-space processor, built the way the training actor builds it."""
     from miles.backends.training_utils.data.token_space_media_process import build_trainer_processor
 
     return build_trainer_processor(
         engine_args, mm_processor_worker_num=1, mm_io_worker_num=1, device=torch.device("cpu")
     )
+
+
+@pytest.fixture(scope="module")
+def trainer_processor(engine_args):
+    return _trainer_processor(engine_args)
 
 
 @pytest.fixture(scope="module")

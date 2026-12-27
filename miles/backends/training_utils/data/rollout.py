@@ -118,8 +118,12 @@ def prepare_rollout_data(
             multimodal_inputs,
             rollout_data["tokens"],
             mm_processor_worker_num=args.trainer_mm_processor_worker_num,
-            # Megatron-Bridge and torch-native models place their media rows and rotate by themselves.
-            with_sglang_placement=args.train_backend == "megatron" and args.megatron_to_hf_mode == "raw",
+            # Megatron-Bridge and torch-native models place their media rows and rotate by themselves,
+            # except models whose token-space core explicitly requests SGLang/token-space row placement (e.g. Inkling2).
+            with_sglang_placement=(
+                (args.train_backend == "megatron" and args.megatron_to_hf_mode == "raw")
+                or getattr(getattr(token_space_processor, "core", None), "requires_sglang_placement", False)
+            ),
             device=current_platform.current_device(),
         )
         rollout_data["multimodal_train_inputs"] = token_space_train_inputs.multimodal_train_inputs

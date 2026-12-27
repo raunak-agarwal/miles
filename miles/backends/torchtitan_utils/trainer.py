@@ -185,16 +185,23 @@ class TitanTrainer(Configurable):
                 "labels": torch.full_like(tokens, index, dtype=torch.long, device=self.device),
                 "positions": positions.to(self.device),
             }
+            mm_inputs = batch.get("multimodal_train_inputs")
             with self.parallelism.activate_spmd():
-                prepared.append(
-                    self.model_parts[0].preprocess_inputs(
-                        input_dict,
-                        parallelism_context=self.parallelism,
-                        parallelism=self.config.parallelism,
-                        max_num_documents=None,
-                        max_context_length=self.config.training.max_context_length,
-                    )
+                item = self.model_parts[0].preprocess_inputs(
+                    input_dict,
+                    parallelism_context=self.parallelism,
+                    parallelism=self.config.parallelism,
+                    max_num_documents=None,
+                    max_context_length=self.config.training.max_context_length,
                 )
+            if mm_inputs:
+                if self.parallelism.cp_enabled or self.parallelism.pp_enabled:
+                    raise NotImplementedError(
+                        "TorchTitan multimodal_train_inputs requires CP=1 and PP=1 (image positions index the full sequence)"
+                    )
+                inputs, labels, model_kwargs, extra = item
+                item = (inputs, labels, {**model_kwargs, "multimodal_train_inputs": mm_inputs}, extra)
+            prepared.append(item)
         return prepared
 
     def _bypass_schedule_probe(self, *, has_backward: bool) -> None:

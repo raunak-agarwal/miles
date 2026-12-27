@@ -64,7 +64,10 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
 
         if i == 0 and not SAMPLE_PRINTED:
             logger.info(
-                f"sft_rollout::generate_rollout example data: {sample=} (raw){messages=} (raw){token_ids=} (raw){loss_mask=} {response_length=}"
+                "sft_rollout::generate_rollout example summary: total_tokens=%d trained_tokens=%d response_length=%d",
+                len(token_ids),
+                sum(loss_mask),
+                response_length,
             )
             SAMPLE_PRINTED = True
 

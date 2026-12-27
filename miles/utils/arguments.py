@@ -1377,12 +1377,15 @@ def _check_multimodal_token_space_processing_args(args, *, sglang: SglangConfig)
         raise ValueError("--inline-media and --shared-media-dir are alternatives: pick one way to carry media")
     if not args.multimodal_token_space_processing:
         return
-    if args.train_backend != "megatron":
+    is_torchtitan_inkling2 = (
+        args.train_backend == "torchtitan" and getattr(args, "titan_model_name", None) == "inkling2"
+    )
+    if args.train_backend != "megatron" and not is_torchtitan_inkling2:
         raise ValueError(
-            f"--multimodal-token-space-processing supports the Megatron backend only, not {args.train_backend}: "
+            f"--multimodal-token-space-processing supports the Megatron backend (or torchtitan --titan-model-name inkling2) only, not {args.train_backend}: "
             "the other trainers never consume the rebuilt media features."
         )
-    if not sglang.actor_value("enable_token_space_processor"):
+    if not getattr(args, "debug_train_only", False) and not sglang.actor_value("enable_token_space_processor"):
         raise ValueError(
             "--multimodal-token-space-processing needs the actor engines to expand media placeholders in token "
             "space; set --sglang-enable-token-space-processor (a frozen reward or reference engine group that "

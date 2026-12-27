@@ -185,6 +185,9 @@ class MediaExpander:
         return token_id
 
     async def expand_images(self, paths: Sequence[str]) -> list[list[int]]:
+        fast_expand = getattr(self.processor.core, "expand_image_tokens", None)
+        if callable(fast_expand):
+            return fast_expand(paths)
         return await _expand_each(
             paths,
             lambda path: self.processor.core.process(

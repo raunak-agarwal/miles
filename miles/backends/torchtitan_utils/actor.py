@@ -122,6 +122,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
             init_tracking(args, primary=False)
 
         _load_initial_checkpoint(self.trainer.engine, load=args.backend.load)
+        self._maybe_attach_vision_tower(self.model_parts, args.hf_checkpoint, device=self.trainer.device)
         iteration = None
         # only saves and --lora-adapter-path use it, and building it probes the layout collectively
         if is_lora_enabled(args) and (args.backend.save is not None or args.lora_adapter_path is not None):
@@ -150,7 +151,26 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         self.prof.on_init_end()
         return start_rollout_id
 
+    def _maybe_attach_vision_tower(self, model_parts, hf_checkpoint: str, *, device: torch.device) -> None:
+        if not self.args.multimodal_token_space_processing or self.args.backend.titan_model_name != "inkling2":
+            return
+        if not hasattr(self.hf_config, "vision_config"):  # config-access-exempt: text-only checkpoints omit vision_config
+            return
+        from miles.backends.torchtitan_utils.models.inkling2.vision import load_frozen_inkling2_vision_tower
+
+        tower = load_frozen_inkling2_vision_tower(hf_checkpoint, device=device)
+        model_parts[0].attach_frozen_vision_tower(tower)
+        logger.info("Attached frozen Inkling2 vision tower from %s on %s", hf_checkpoint, device)
+
+    def _move_vision_towers(self, model_parts, *, to_host: bool) -> None:
+        target = torch.device("cpu") if to_host else current_platform.current_device()
+        for part in model_parts:
+            tower = part.__dict__.get("vision_tower")
+            if tower is not None:
+                tower.to(target)
+
     def _move_train_state(self, *, to_host: bool) -> None:
+        self._move_vision_towers(self.model_parts, to_host=to_host)
         if not self.args.backend.optimizer_cpu_offload:
             super()._move_train_state(to_host=to_host)
             return
@@ -184,6 +204,7 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         ref_trainer = TitanTrainer(ref_config, parallelism=self.trainer.parallelism)
         ref_trainer.configure_loss_reduction(gather_cp_logits=self._gather_cp_logits)
         ref_trainer.engine.load_checkpoint()
+        self._maybe_attach_vision_tower(ref_trainer.model_parts, args.ref_load, device=torch.device("cpu"))
         for part in ref_trainer.model_parts:
             part.eval()
             part.requires_grad_(False)
@@ -197,9 +218,11 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
     def _ref_context(self):
         for part in self._ref_parts:
             part.to(current_platform.current_device())
+        self._move_vision_towers(self._ref_parts, to_host=False)
         try:
             yield
         finally:
+            self._move_vision_towers(self._ref_parts, to_host=True)
             for part in self._ref_parts:
                 part.cpu()
             torch.accelerator.empty_cache()
