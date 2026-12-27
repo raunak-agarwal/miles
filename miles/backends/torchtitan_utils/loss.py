@@ -20,6 +20,7 @@ class RLLossAdapter(BaseLoss):
         self._cp_mesh = None
         self._gather_cp_logits = True
         self._grad_scale = 1.0
+        self._tiled_sft_model = None
 
     def set_context_parallel(self, mesh, *, gather_cp_logits: bool) -> None:
         self._cp_mesh, self._gather_cp_logits = mesh, gather_cp_logits
@@ -27,19 +28,31 @@ class RLLossAdapter(BaseLoss):
     def set_gradient_scale(self, scale: float) -> None:
         self._grad_scale = scale
 
-    def arm(self, batches: list, closure: Callable, *, is_training: bool) -> None:
+    def arm(self, batches: list, closure: Callable, *, is_training: bool, tiled_sft_model=None) -> None:
         self._batches, self._closure, self._is_training = batches, closure, is_training
+        self._tiled_sft_model = tiled_sft_model
+        self._results = {}
+
+    def disarm(self) -> None:
+        self._batches = None
+        self._closure = None
+        self._tiled_sft_model = None
         self._results = {}
 
     def collect(self) -> list:
-        missing = [i for i in range(len(self._batches)) if i not in self._results]
-        if missing:
-            raise RuntimeError(f"the schedule never ran microbatch(es) {missing}")
-        return [self._results[i] for i in range(len(self._batches))]
+        try:
+            missing = [i for i in range(len(self._batches)) if i not in self._results]
+            if missing:
+                raise RuntimeError(f"the schedule never ran microbatch(es) {missing}")
+            return [self._results[i] for i in range(len(self._batches))]
+        finally:
+            self.disarm()
 
     def __call__(self, pred, target, **kwargs):
         index = int(target.flatten()[0])
         batch = self._batches[index]
+        if self._tiled_sft_model is not None:
+            batch = {**batch, "tiled_sft_model": self._tiled_sft_model}
         if self._cp_mesh is not None:
             if self._gather_cp_logits:
                 pred = all_gather_single_autograd(pred, 0, self._cp_mesh.get_group())

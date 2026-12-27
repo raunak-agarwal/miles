@@ -78,12 +78,16 @@ def validate_torchtitan_args(args) -> None:
                 f"--max-seq-len {args.max_seq_len}: torchtitan builds its "
                 "rotary embeddings for the former, so a longer sequence would index past them"
             )
-    elif args.seq_length <= args.rollout_max_response_len:
+    elif args.rollout_max_response_len is not None and args.seq_length <= args.rollout_max_response_len:
         raise ValueError(
             f"--seq-length {args.seq_length} leaves no room for a prompt ahead of "
             f"--rollout-max-response-len {args.rollout_max_response_len}: torchtitan builds its "
             "rotary embeddings for the former, and a prompt-plus-response beyond them asserts "
             "inside the rope kernel"
+        )
+    if args.save_hf is not None and args.save is None:
+        raise ValueError(
+            "--save-hf requires --save on the torchtitan backend (HF export runs inside save_model when --save is set)"
         )
 
     if args.titan_fsdp_reduce_dtype not in _FSDP_REDUCE_DTYPES:

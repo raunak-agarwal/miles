@@ -73,6 +73,7 @@ TRAIN_KEYS = FORWARD_ONLY_KEYS + [
     "ref_log_probs",
     "rollout_log_probs",
     "opd_reverse_kl",
+    "sample_weights",
     *ROLLOUT_TOPK_KEYS,
 ]
 SAMPLING_MASK_KEYS = ["rollout_sampling_mask_ids", "rollout_sampling_mask_offsets"]
@@ -308,6 +309,10 @@ class TorchNativeTrainRayActor(TrainRayActor):
             align=self.align_token_side_channel,
         )
         data_iterator = data_iterators[0]
+        if self.args.loss_type == "sft_loss":
+            # SFT loss computes NLL directly against ground-truth tokens and does not use
+            # ref_log_probs, old actor log_probs, or RL advantages.
+            return data_iterator, num_microbatches
         num_score_only = rollout_data.get("num_score_only_microbatches", 0)
         scored_microbatches = num_microbatches + ([num_score_only] if num_score_only else [])
 

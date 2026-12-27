@@ -493,6 +493,24 @@ def sft_loss_function(
         Tuple of `(loss, metrics)` where `metrics` contains a single detached
         scalar "loss".
     """
+    tiled_model = batch.get("tiled_sft_model")
+    if tiled_model is not None:
+        chunk_size = getattr(args, "log_probs_chunk_size", -1)
+        tile_size = chunk_size if chunk_size and chunk_size > 0 else 2048
+        loss = tiled_model.compute_tiled_sft_loss(
+            logits.squeeze(0),
+            batch,
+            calculate_per_token_loss=args.backend.calculate_per_token_loss,
+            tile_size=tile_size,
+            temperature=getattr(args, "rollout_temperature", 1.0),
+        )
+        return (
+            loss,
+            {
+                "loss": loss.clone().detach(),
+            },
+        )
+
     response_lengths = batch["response_lengths"]
     total_lengths = batch["total_lengths"]
 
@@ -508,6 +526,9 @@ def sft_loss_function(
     )
 
     log_probs = log_probs_and_entropy["log_probs"]
+    sample_weights = batch.get("sample_weights")
+    if sample_weights is not None:
+        log_probs = [lp * float(w) for lp, w in zip(log_probs, sample_weights, strict=True)]
     log_probs = torch.cat(log_probs, dim=0)
     loss = -sum_of_sample_mean(log_probs)
 

@@ -101,8 +101,9 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
         # a layout that scores each CP rank's own logit rows needs no [T, V] gather
         self._gather_cp_logits = not response_layout_type(args).scores_logit_row_shards
         self.trainer.configure_loss_reduction(gather_cp_logits=self._gather_cp_logits)
+        self.trainer.set_tiled_sft_loss(args.loss_type == "sft_loss")
         # actor train and actor log-probs differ in grad mode; the frozen ref model differs in requires_grad
-        actor_passes = 1 if args.skip_actor_forward_only else 2
+        actor_passes = 1 if (args.skip_actor_forward_only or args.loss_type == "sft_loss") else 2
         self.trainer.configure_fixed_shape_compile(num_passes=actor_passes + int(with_ref))
         set_parallel_state(
             create_titan_parallel_state(self.trainer.parallelism, is_pp_last_stage=self.trainer.has_last_stage())
@@ -154,13 +155,33 @@ class TorchtitanTrainRayActor(TorchNativeTrainRayActor):
     def _maybe_attach_vision_tower(self, model_parts, hf_checkpoint: str, *, device: torch.device) -> None:
         if not self.args.multimodal_token_space_processing or self.args.backend.titan_model_name != "inkling2":
             return
-        if not hasattr(self.hf_config, "vision_config"):  # config-access-exempt: text-only checkpoints omit vision_config
-            return
-        from miles.backends.torchtitan_utils.models.inkling2.vision import load_frozen_inkling2_vision_tower
+        import json
+        from pathlib import Path
 
+        from miles.backends.torchtitan_utils.models.inkling2.vision import (
+            IMAGE_PLACEHOLDER_TOKEN,
+            IMAGE_PLACEHOLDER_TOKEN_ID,
+            load_frozen_inkling2_vision_tower,
+        )
+
+        config_path = Path(hf_checkpoint) / "config.json"
+        if not config_path.is_file():
+            raise FileNotFoundError(f"Inkling2 checkpoint {hf_checkpoint} is missing config.json")
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(cfg.get("vision_config"), dict):
+            raise ValueError(
+                f"--multimodal-token-space-processing with --titan-model-name inkling2 requires vision_config "
+                f"in {config_path}"
+            )
+        image_token_id = IMAGE_PLACEHOLDER_TOKEN_ID
+        tokenizer = getattr(self, "tokenizer", None)
+        if tokenizer is not None:
+            resolved = tokenizer.convert_tokens_to_ids(IMAGE_PLACEHOLDER_TOKEN)
+            if resolved is not None and resolved != getattr(tokenizer, "unk_token_id", None):
+                image_token_id = int(resolved)
         tower = load_frozen_inkling2_vision_tower(hf_checkpoint, device=device)
-        model_parts[0].attach_frozen_vision_tower(tower)
-        logger.info("Attached frozen Inkling2 vision tower from %s on %s", hf_checkpoint, device)
+        model_parts[0].attach_frozen_vision_tower(tower, image_placeholder_token_id=image_token_id)
+        logger.info("Attached frozen Inkling2 vision tower on %s", device)
 
     def _move_vision_towers(self, model_parts, *, to_host: bool) -> None:
         target = torch.device("cpu") if to_host else current_platform.current_device()

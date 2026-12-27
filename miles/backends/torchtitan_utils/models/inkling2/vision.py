@@ -518,19 +518,86 @@ def load_frozen_inkling2_vision_tower(
     return tower.requires_grad_(False).eval()
 
 
-def _contiguous_runs(token_ids: Sequence[int], target_id: int) -> list[tuple[int, int]]:
-    runs: list[tuple[int, int]] = []
-    start: int | None = None
-    for idx, tid in enumerate(token_ids):
-        if tid == target_id:
-            if start is None:
-                start = idx
-        elif start is not None:
-            runs.append((start, idx))
-            start = None
-    if start is not None:
-        runs.append((start, len(token_ids)))
-    return runs
+def encode_images_chunked(
+    vision_tower: nn.Module,
+    vision_patches_bthwc: torch.Tensor,
+    vision_grid_thw: torch.Tensor,
+    *,
+    max_patches: int = _MAX_MERGED_PATCHES_PER_VISION_CHUNK,
+) -> torch.Tensor:
+    """Run any Inkling2 vision tower in whole-image chunks bounded by ``max_patches`` merged patches.
+
+    ViT attention is strictly per-image, so chunking across whole images is mathematically
+    identical while capping peak activation VRAM for both SGLang's encoder and the pure-PyTorch
+    fallback on 100+-image episodes.
+    """
+    if vision_grid_thw.device.type != "cpu" or vision_grid_thw.ndim != 2 or vision_grid_thw.shape[1] != 3:
+        raise ValueError("vision_grid_thw must be a CPU tensor with shape [num_images, 3]")
+    if vision_grid_thw.dtype not in (torch.int32, torch.int64):
+        raise ValueError("vision_grid_thw must contain integer dimensions")
+    grid = vision_grid_thw.tolist()
+    if not grid:
+        return vision_tower(vision_patches_bthwc, vision_grid_thw)
+    total_patches = sum(h * w for _, h, w in grid)
+    if total_patches <= max_patches or len(grid) == 1:
+        return vision_tower(vision_patches_bthwc, vision_grid_thw)
+
+    outputs: list[torch.Tensor] = []
+    patch_offset = 0
+    img_start = 0
+    chunk_patches = 0
+    for idx, row in enumerate(grid):
+        n = row[1] * row[2]
+        if idx > img_start and chunk_patches + n > max_patches:
+            outputs.append(
+                vision_tower(
+                    vision_patches_bthwc[patch_offset : patch_offset + chunk_patches],
+                    vision_grid_thw[img_start:idx],
+                )
+            )
+            patch_offset += chunk_patches
+            img_start = idx
+            chunk_patches = 0
+        chunk_patches += n
+    if img_start < len(grid):
+        outputs.append(
+            vision_tower(
+                vision_patches_bthwc[patch_offset : patch_offset + chunk_patches],
+                vision_grid_thw[img_start:],
+            )
+        )
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=0)
+
+
+def _partition_placeholder_spans(
+    token_ids: Sequence[int], target_id: int, counts: Sequence[int]
+) -> list[tuple[int, int]]:
+    """Partition all occurrences of ``target_id`` into contiguous spans matching ``counts``.
+
+    Handles adjacent images cleanly (two consecutive placeholder runs without a separator token)
+    while still rejecting split runs, extra placeholders, or mismatched token counts.
+    """
+    positions = [idx for idx, tid in enumerate(token_ids) if tid == target_id]
+    expected_total = sum(counts)
+    if len(positions) != expected_total:
+        raise ValueError(
+            f"Inkling2 image placeholder mismatch: found {len(positions)} token(s) in input_ids "
+            f"for {len(counts)} image(s) expecting {expected_total} patches"
+        )
+    spans: list[tuple[int, int]] = []
+    cursor = 0
+    for idx, count in enumerate(counts):
+        if count <= 0:
+            raise ValueError(f"Inkling2 image {idx} has non-positive patch count {count}")
+        chunk = positions[cursor : cursor + count]
+        start = chunk[0]
+        if chunk[-1] - start + 1 != count:
+            raise ValueError(
+                f"Inkling2 image {idx} placeholder span is not contiguous (expected {count} consecutive tokens)"
+            )
+        spans.append((start, start + count))
+        cursor += count
+    return spans
 
 
 class Inkling2TokenSpaceCore:
@@ -542,6 +609,7 @@ class Inkling2TokenSpaceCore:
     """
 
     requires_sglang_placement = True
+    stage_tensors_on_cpu = True
 
     def __init__(self, *, image_token_id: int = IMAGE_PLACEHOLDER_TOKEN_ID) -> None:
         try:
@@ -593,8 +661,13 @@ class Inkling2TokenSpaceCore:
 
         images = list(image_data or [])
         ids = [int(t) for t in input_ids]
+        if mm_token_expansion_start_len < 0 or mm_token_expansion_start_len > len(ids):
+            raise ValueError(
+                f"mm_token_expansion_start_len ({mm_token_expansion_start_len}) out of bounds "
+                f"for input_ids length {len(ids)}"
+            )
         if not images:
-            if self.image_token_id in ids[mm_token_expansion_start_len:]:
+            if self.image_token_id in ids:
                 raise ValueError("Found Inkling2 image placeholder(s) with no image_data")
             return {
                 "input_ids": torch.tensor([ids], dtype=torch.long),
@@ -609,22 +682,17 @@ class Inkling2TokenSpaceCore:
             # Expansion mode: expand every single placeholder at index >= mm_token_expansion_start_len.
             prefix = ids[:mm_token_expansion_start_len]
             tail = ids[mm_token_expansion_start_len:]
-            prior_runs = _contiguous_runs(prefix, self.image_token_id)
             tail_positions = [i for i, tid in enumerate(tail) if tid == self.image_token_id]
-            expected_new = len(counts) - len(prior_runs)
-            if len(tail_positions) != expected_new:
+            num_prior = len(counts) - len(tail_positions)
+            if num_prior < 0:
                 raise ValueError(
                     f"Inkling2 expansion mismatch: found {len(tail_positions)} placeholder(s) after "
-                    f"offset {mm_token_expansion_start_len}, expected {expected_new}"
+                    f"offset {mm_token_expansion_start_len}, exceeding total {len(counts)} image(s)"
                 )
-            for run, expected_count in zip(prior_runs, counts[: len(prior_runs)], strict=True):
-                if run[1] - run[0] != expected_count:
-                    raise ValueError(
-                        f"Inkling2 pre-expanded image span length {run[1] - run[0]} != expected {expected_count}"
-                    )
+            prior_runs = _partition_placeholder_spans(prefix, self.image_token_id, counts[:num_prior])
             expanded = list(prefix)
             spans: list[list[tuple[int, int]]] = [[run] for run in prior_runs]
-            new_cursor = len(prior_runs)
+            new_cursor = num_prior
             for tid in tail:
                 if tid == self.image_token_id:
                     n = counts[new_cursor]
@@ -637,17 +705,7 @@ class Inkling2TokenSpaceCore:
             ids = expanded
         else:
             # Trainer rebuild mode: input_ids already hold expanded runs of image_token_id.
-            runs = _contiguous_runs(ids, self.image_token_id)
-            if len(runs) != len(counts):
-                raise ValueError(
-                    f"Inkling2 rebuild mismatch: found {len(runs)} image span(s) in input_ids "
-                    f"for {len(counts)} image(s)"
-                )
-            for idx, (run, expected_count) in enumerate(zip(runs, counts, strict=True)):
-                if run[1] - run[0] != expected_count:
-                    raise ValueError(
-                        f"Inkling2 image {idx} span length {run[1] - run[0]} != expected {expected_count} patches"
-                    )
+            runs = _partition_placeholder_spans(ids, self.image_token_id, counts)
             spans = [[run] for run in runs]
 
         return {

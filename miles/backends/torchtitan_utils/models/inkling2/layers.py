@@ -4,7 +4,12 @@ from functools import cache
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torch.nn.attention.flex_attention import AuxRequest, create_block_mask, flex_attention
+from torch.nn.attention.flex_attention import (
+    AuxRequest,
+    BlockMask,
+    _DEFAULT_SPARSE_BLOCK_SIZE,
+    flex_attention,
+)
 from torchtitan.models.base.module import Module
 from torchtitan.models.common.activation import BinaryActivationFn
 from torchtitan.models.common.linear import Linear
@@ -233,6 +238,9 @@ class PackedDocs:
     def block_mask(self, window: int | None):
         if window not in self._masks:
             doc_ids = self.doc_ids
+            length = int(doc_ids.shape[0])
+            block_size = _DEFAULT_SPARSE_BLOCK_SIZE
+            device = doc_ids.device
 
             def mask_mod(b, h, q_idx, kv_idx):
                 keep = (q_idx >= kv_idx) & (doc_ids[q_idx] == doc_ids[kv_idx])
@@ -240,8 +248,60 @@ class PackedDocs:
                     keep = keep & (q_idx - kv_idx <= window)
                 return keep
 
-            length = doc_ids.shape[0]
-            self._masks[window] = create_block_mask(mask_mod, None, None, length, length, device=doc_ids.device)
+            # Build block-level sparse metadata directly in O((T / B)^2) memory (~30 MB at 348k)
+            # instead of eager create_block_mask's dense O(T^2) token mask (~485 GB at 348k).
+            num_blocks = (length + block_size - 1) // block_size
+            full_blocks = length // block_size
+            b_idx = torch.arange(num_blocks, device=device, dtype=torch.int64)
+            lo = b_idx * block_size
+            hi = (lo + block_size - 1).clamp(max=length - 1)
+            # doc_ids is monotonically non-decreasing across packed documents.
+            doc_min = doc_ids[lo]
+            doc_max = doc_ids[hi]
+
+            qb = b_idx[:, None]
+            kb = b_idx[None, :]
+            any_valid = (kb <= qb) & (doc_max[None, :] >= doc_min[:, None]) & (doc_min[None, :] <= doc_max[:, None])
+            if window is not None:
+                any_valid = any_valid & (hi[None, :] >= lo[:, None] - window)
+
+            single_doc = doc_min == doc_max
+            all_valid = (
+                (kb < qb)
+                & (qb < full_blocks)
+                & (kb < full_blocks)
+                & single_doc[:, None]
+                & single_doc[None, :]
+                & (doc_min[:, None] == doc_min[None, :])
+            )
+            if window is not None:
+                all_valid = all_valid & (hi[:, None] - lo[None, :] <= window)
+            partial = any_valid & ~all_valid
+
+            def _pack_bool_grid(mask_2d: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                counts = mask_2d.sum(dim=-1, dtype=torch.int32)
+                # PyTorch's BlockMask expects kv_indices trailing dim == num_kv_blocks (~30 MB at 348k tokens).
+                indices = torch.zeros((num_blocks, num_blocks), dtype=torch.int32, device=device)
+                q_coords, k_coords = mask_2d.nonzero(as_tuple=True)
+                if q_coords.numel():
+                    row_offsets = torch.cumsum(counts, dim=0) - counts
+                    slot = torch.arange(q_coords.numel(), device=device, dtype=torch.int64) - row_offsets[q_coords]
+                    indices[q_coords, slot] = k_coords.to(torch.int32)
+                return counts.view(1, 1, num_blocks), indices.view(1, 1, num_blocks, num_blocks)
+
+            kv_num_blocks, kv_indices = _pack_bool_grid(partial)
+            full_kv_num_blocks, full_kv_indices = _pack_bool_grid(all_valid)
+            has_full = int(full_kv_num_blocks.max().item()) > 0
+            self._masks[window] = BlockMask.from_kv_blocks(
+                kv_num_blocks,
+                kv_indices,
+                full_kv_num_blocks if has_full else None,
+                full_kv_indices if has_full else None,
+                BLOCK_SIZE=block_size,
+                mask_mod=mask_mod,
+                seq_lengths=(length, length),
+                compute_q_blocks=True,
+            )
         return self._masks[window]
 
 

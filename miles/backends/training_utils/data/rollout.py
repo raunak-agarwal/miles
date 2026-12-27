@@ -101,6 +101,8 @@ def prepare_rollout_data(
         rollout_data["rollout_mask_sums"] = torch.tensor(
             rollout_data["rollout_mask_sums"], dtype=torch.float32, device=sample_device
         )
+    if "sample_weights" in rollout_data:
+        rollout_data["sample_weights"] = [float(w) for w in rollout_data["sample_weights"]]
     if args.enable_witness:
         seq_witness_ids = rollout_data.pop("seq_witness_ids")
         rollout_data["witness_ids"] = [
@@ -457,8 +459,8 @@ def get_batch(
                 local_len=cu_seqlens_host[-1] // cp_size,
             )
 
-        multimodal_data = {}  # key -> concatenated tensor
-        multimodal_num_items = {}  # key -> list of item counts per sequence
+        multimodal_lists: dict[str, list[torch.Tensor]] = {}
+        multimodal_num_items: dict[str, list[int]] = {}  # key -> list of item counts per sequence
         for i, mm_input_dict in enumerate(multimodal_train_inputs):
             if mm_input_dict is not None:
                 for key, mm_tensor in mm_input_dict.items():
@@ -467,12 +469,12 @@ def get_batch(
                     # and mm_audio_positions from the Inkling expansion.
                     if key.endswith("_positions"):
                         mm_tensor = packed_rows(mm_tensor, i)
-                    if key not in multimodal_data:
-                        multimodal_data[key] = mm_tensor
-                        multimodal_num_items[key] = [mm_tensor.size(0)]
-                    else:
-                        multimodal_data[key] = torch.cat([multimodal_data[key], mm_tensor], dim=0)
-                        multimodal_num_items[key].append(mm_tensor.size(0))
+                    multimodal_lists.setdefault(key, []).append(mm_tensor)
+                    multimodal_num_items.setdefault(key, []).append(mm_tensor.size(0))
+        multimodal_data = {
+            key: tensors[0] if len(tensors) == 1 else torch.cat(tensors, dim=0)
+            for key, tensors in multimodal_lists.items()
+        }
         batch["multimodal_train_inputs"] = multimodal_data
         batch["multimodal_num_items"] = multimodal_num_items
 

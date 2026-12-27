@@ -77,6 +77,114 @@ class _Fp32OutMatmul(torch.autograd.Function):
         return grad_x, grad_w
 
 
+class _TiledSoftcappedNLL(torch.autograd.Function):
+    """Memory-bounded tiled LM-head projection + softcap + cross-entropy for SFT.
+
+    Runs inside a single ``Fp32OutLinear.forward`` call so FSDP2 unshards ``lm_head.weight``
+    once in forward and once in backward across every rank, even when ranks hold different
+    numbers of supervised tokens (including zero). Never materializes ``[T, V]``.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x_ND: torch.Tensor,
+        w_VD: torch.Tensor,
+        targets_N: torch.Tensor,
+        row_weights_N: torch.Tensor,
+        unpadded_vocab_size: int,
+        softcap: float,
+        tile_size: int,
+        temperature: float = 1.0,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(x_ND, w_VD, targets_N, row_weights_N)
+        ctx.unpadded_vocab_size = int(unpadded_vocab_size)
+        ctx.softcap = float(softcap)
+        ctx.tile_size = max(1, int(tile_size))
+        ctx.temperature = float(temperature) if temperature and temperature > 0 else 1.0
+        n = x_ND.shape[0]
+        if n == 0:
+            return torch.zeros((), device=x_ND.device, dtype=torch.float32)
+
+        w_valid = w_VD[: ctx.unpadded_vocab_size].to(x_ND.dtype)
+        use_cuda_mm = x_ND.is_cuda
+        total = torch.zeros((), device=x_ND.device, dtype=torch.float32)
+        with torch.no_grad():
+            for start in range(0, n, ctx.tile_size):
+                end = min(start + ctx.tile_size, n)
+                x_tile = x_ND[start:end]
+                tgt_tile = targets_N[start:end]
+                rw_tile = row_weights_N[start:end]
+                if use_cuda_mm:
+                    raw_logits = torch.mm(x_tile, w_valid.t(), out_dtype=torch.float32)
+                else:
+                    raw_logits = torch.nn.functional.linear(x_tile.float(), w_valid.float())
+                logits = ctx.softcap * torch.tanh(raw_logits / ctx.softcap) if ctx.softcap else raw_logits
+                if ctx.temperature != 1.0:
+                    logits = logits / ctx.temperature
+                nll = torch.nn.functional.cross_entropy(logits, tgt_tile, reduction="none")
+                total = total + (nll * rw_tile).sum(dtype=torch.float32)
+        return total
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_ND, w_VD, targets_N, row_weights_N = ctx.saved_tensors
+        n = x_ND.shape[0]
+        if n == 0:
+            return torch.zeros_like(x_ND), torch.zeros_like(w_VD), None, None, None, None, None, None
+
+        v_valid = ctx.unpadded_vocab_size
+        cap = ctx.softcap
+        tile_size = ctx.tile_size
+        inv_temp = 1.0 / ctx.temperature
+        w_valid = w_VD[:v_valid].to(x_ND.dtype)
+        use_cuda_mm = x_ND.is_cuda
+
+        grad_x = torch.empty_like(x_ND)
+        grad_w_valid_fp32 = torch.zeros((v_valid, w_VD.shape[1]), device=w_VD.device, dtype=torch.float32)
+        grad_scale = grad_out.to(torch.float32)
+
+        with torch.no_grad():
+            for start in range(0, n, tile_size):
+                end = min(start + tile_size, n)
+                x_tile = x_ND[start:end]
+                tgt_tile = targets_N[start:end]
+                rw_tile = row_weights_N[start:end]
+                if use_cuda_mm:
+                    raw_logits = torch.mm(x_tile, w_valid.t(), out_dtype=torch.float32)
+                else:
+                    raw_logits = torch.nn.functional.linear(x_tile.float(), w_valid.float())
+                if cap:
+                    tanh_val = torch.tanh(raw_logits / cap)
+                    logits = cap * tanh_val
+                else:
+                    tanh_val = None
+                    logits = raw_logits
+                if inv_temp != 1.0:
+                    logits = logits * inv_temp
+
+                probs = torch.softmax(logits, dim=-1)
+                row_idx = torch.arange(end - start, device=probs.device)
+                probs[row_idx, tgt_tile] -= 1.0
+                d_logits = probs * (grad_scale * inv_temp * rw_tile).unsqueeze(-1)
+                if tanh_val is not None:
+                    d_raw = d_logits * (1.0 - tanh_val * tanh_val)
+                else:
+                    d_raw = d_logits
+
+                d_raw_in = d_raw.to(x_ND.dtype)
+                if use_cuda_mm:
+                    grad_x[start:end] = torch.mm(d_raw_in, w_valid, out_dtype=torch.float32).to(x_ND.dtype)
+                    grad_w_valid_fp32.add_(torch.mm(d_raw_in.t(), x_tile, out_dtype=torch.float32))
+                else:
+                    grad_x[start:end] = torch.mm(d_raw_in.float(), w_valid.float()).to(x_ND.dtype)
+                    grad_w_valid_fp32.add_(torch.mm(d_raw_in.float().t(), x_tile.float()))
+
+        grad_w = torch.zeros_like(w_VD)
+        grad_w[:v_valid] = grad_w_valid_fp32.to(w_VD.dtype)
+        return grad_x, grad_w, None, None, None, None, None, None
+
+
 class Fp32OutLinear(Module):
     """bf16 GEMM with an fp32 output, as the checkpoint's unembedding requests."""
 
@@ -92,7 +200,19 @@ class Fp32OutLinear(Module):
     def reset_parameters(self) -> None:
         nn.init.normal_(self.weight, std=self.weight.shape[1] ** -0.5)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, tiled_sft_spec: tuple | None = None) -> torch.Tensor:
+        if tiled_sft_spec is not None:
+            targets, row_weights, unpadded_vocab_size, softcap, tile_size, temperature = tiled_sft_spec
+            return _TiledSoftcappedNLL.apply(
+                x.reshape(-1, x.shape[-1]),
+                self.weight,
+                targets,
+                row_weights,
+                unpadded_vocab_size,
+                softcap,
+                tile_size,
+                temperature,
+            )
         if not x.is_cuda:
             return torch.nn.functional.linear(x.float(), self.weight.to(x.dtype).float())
         return _Fp32OutMatmul.apply(x.reshape(-1, x.shape[-1]), self.weight.to(x.dtype)).view(*x.shape[:-1], -1)
@@ -305,11 +425,15 @@ class Inkling2Model(Decoder):
         new_partial, *appended = checkpoint(run, partial, *blocks, *bank, use_reentrant=False)
         return [*blocks, *appended], new_partial
 
-    def attach_frozen_vision_tower(self, vision_tower: nn.Module) -> None:
+    def attach_frozen_vision_tower(
+        self, vision_tower: nn.Module, *, image_placeholder_token_id: int | None = None
+    ) -> None:
         """Keep the frozen vision tower outside ``_modules`` so FSDP, optimizers, DCP checkpoints,
         row-norm projection and HF weight sync never see it (``--save-hf`` copies ``model.visual.*``
         untouched from the source checkpoint)."""
         self.__dict__["vision_tower"] = vision_tower.requires_grad_(False).eval()
+        if image_placeholder_token_id is not None:
+            self.image_placeholder_token_id = int(image_placeholder_token_id)
 
     def _inject_vision_embeddings(
         self,
@@ -317,9 +441,41 @@ class Inkling2Model(Decoder):
         tokens: torch.Tensor,
         multimodal_train_inputs: dict[str, torch.Tensor],
     ) -> torch.Tensor:
+        from miles.backends.torchtitan_utils.models.inkling2.vision import (
+            IMAGE_PLACEHOLDER_TOKEN_ID,
+            encode_images_chunked,
+        )
+
+        image_token_id = getattr(self, "image_placeholder_token_id", IMAGE_PLACEHOLDER_TOKEN_ID)
+        expected_positions = torch.nonzero(tokens == image_token_id, as_tuple=True)[0]
         patches = multimodal_train_inputs.get("vision_patches_bthwc")
-        if patches is None or patches.numel() == 0:
+        raw_positions = multimodal_train_inputs.get("mm_image_positions")
+        has_patches = patches is not None and patches.numel() > 0
+        has_positions = raw_positions is not None and raw_positions.numel() > 0
+
+        if expected_positions.numel() == 0:
+            if has_patches or has_positions:
+                raise ValueError(
+                    "Inkling2Model received multimodal image inputs for a sequence with no image placeholder tokens"
+                )
             return partial
+
+        if not has_patches or not has_positions:
+            raise ValueError(
+                f"Inkling2Model sequence has {expected_positions.numel()} image placeholder token(s) "
+                "but multimodal_train_inputs is missing vision_patches_bthwc or mm_image_positions"
+            )
+        if raw_positions.dtype not in (torch.int32, torch.int64) or raw_positions.ndim != 1:
+            raise ValueError(
+                f"Inkling2 mm_image_positions must be a 1D integer tensor, got dtype={raw_positions.dtype} shape={tuple(raw_positions.shape)}"
+            )
+        positions = raw_positions.to(device=partial.device, dtype=torch.long)
+        if not torch.equal(positions, expected_positions):
+            raise ValueError(
+                "Inkling2 mm_image_positions do not match the ordered image placeholder positions in tokens "
+                f"(got {positions.numel()} position(s) vs {expected_positions.numel()} placeholder(s))"
+            )
+
         vision_tower = self.__dict__.get("vision_tower")
         if vision_tower is None:
             raise RuntimeError(
@@ -327,11 +483,11 @@ class Inkling2Model(Decoder):
                 "enable --multimodal-token-space-processing or call attach_frozen_vision_tower()."
             )
         grid_thw = multimodal_train_inputs["vision_grid_thw"]
-        positions = multimodal_train_inputs["mm_image_positions"].to(device=partial.device, dtype=torch.long)
         if next(vision_tower.parameters()).device != partial.device:
             vision_tower.to(device=partial.device)
         with torch.no_grad():
-            image_embeds = vision_tower(
+            image_embeds = encode_images_chunked(
+                vision_tower,
                 patches.to(device=partial.device, dtype=torch.bfloat16),
                 grid_thw.detach().cpu(),
             )
@@ -339,15 +495,88 @@ class Inkling2Model(Decoder):
             raise ValueError(
                 f"Inkling2 vision tower emitted {image_embeds.shape[0]} rows for {positions.numel()} image positions"
             )
-        if positions.numel() == 0:
-            return partial
-        if positions.min().item() < 0 or positions.max().item() >= partial.shape[0]:
-            raise ValueError(
-                f"Inkling2 mm_image_positions out of bounds for sequence length {partial.shape[0]}"
-            )
         # Like the serving engine and Megatron Inkling2GPTModel, image rows take the raw vision
         # output without embed_norm; out-of-place index_put keeps text-token autograd intact.
         return partial.index_put((positions,), image_embeds.to(dtype=partial.dtype))
+
+    supports_tiled_sft_loss = True
+
+    def compute_tiled_sft_loss(
+        self,
+        hidden: torch.Tensor,
+        batch: dict,
+        *,
+        calculate_per_token_loss: bool,
+        tile_size: int = 2048,
+        temperature: float = 1.0,
+    ) -> torch.Tensor:
+        """Compute exact shifted SFT negative log-likelihood via a single FSDP2-safe tiled LM-head call."""
+        unconcat_tokens = batch["unconcat_tokens"]
+        total_lengths = batch["total_lengths"]
+        response_lengths = batch["response_lengths"]
+        loss_masks = batch["loss_masks"]
+        denominators = batch.get("rollout_mask_sums")
+        sample_weights = batch.get("sample_weights")
+
+        hidden_indices: list[torch.Tensor] = []
+        target_chunks: list[torch.Tensor] = []
+        weight_chunks: list[torch.Tensor] = []
+
+        seq_start = 0
+        for i, (tokens, total_len, resp_len, mask) in enumerate(
+            zip(unconcat_tokens, total_lengths, response_lengths, loss_masks, strict=True)
+        ):
+            prompt_len = int(total_len) - int(resp_len)
+            mask_f = mask.to(device=hidden.device, dtype=torch.float32)
+            # Target token at position (prompt_len + j) is predicted by hidden[seq_start + prompt_len + j - 1].
+            local_j = torch.nonzero(mask_f != 0, as_tuple=True)[0]
+            if local_j.numel() > 0:
+                valid = (prompt_len + local_j) >= 1
+                local_j = local_j[valid]
+            if local_j.numel() > 0:
+                h_idx = seq_start + prompt_len - 1 + local_j
+                t_idx = (prompt_len + local_j).to(device=tokens.device)
+                tgt = tokens[t_idx].to(device=hidden.device, dtype=torch.long)
+                sw = float(sample_weights[i]) if sample_weights is not None else 1.0
+                if calculate_per_token_loss:
+                    rw_scale = sw
+                else:
+                    if denominators is not None:
+                        d_item = denominators[i]
+                        denom = float(d_item.item()) if isinstance(d_item, torch.Tensor) else float(d_item)
+                    else:
+                        denom = float(mask_f.sum().item())
+                    rw_scale = sw / max(denom, 1.0)
+                hidden_indices.append(h_idx)
+                target_chunks.append(tgt)
+                weight_chunks.append(mask_f[local_j] * rw_scale)
+            seq_start += int(total_len)
+
+        if hidden_indices:
+            sel_idx = torch.cat(hidden_indices, dim=0)
+            hidden_sel = hidden.index_select(0, sel_idx)
+            targets = torch.cat(target_chunks, dim=0)
+            row_weights = torch.cat(weight_chunks, dim=0)
+        else:
+            hidden_sel = hidden[:0]
+            targets = torch.empty((0,), device=hidden.device, dtype=torch.long)
+            row_weights = torch.empty((0,), device=hidden.device, dtype=torch.float32)
+
+        loss = self.lm_head(
+            hidden_sel,
+            tiled_sft_spec=(
+                targets,
+                row_weights,
+                self.unpadded_vocab_size,
+                self.final_logit_softcapping,
+                tile_size,
+                temperature,
+            ),
+        )
+        # Keep hidden connected to the graph even when this microbatch has 0 supervised tokens.
+        if not hidden_indices:
+            loss = loss + 0.0 * hidden.sum(dtype=torch.float32)
+        return loss
 
     def forward(
         self,
@@ -358,12 +587,13 @@ class Inkling2Model(Decoder):
         padding_mask: torch.Tensor | None = None,
         aux_loss_denominators: torch.Tensor | None = None,
         multimodal_train_inputs: dict[str, torch.Tensor] | None = None,
+        return_hidden: bool = False,
     ) -> torch.Tensor:
         assert positions is not None and positions.ndim == 1, "Inkling2 trains on one packed sequence"
         docs = PackedDocs.build(positions, n_floor=self.log_scaling_n_floor, alpha=self.log_scaling_alpha)
         partial = self.embed_norm(self.tok_embeddings(tokens))
-        if multimodal_train_inputs:
-            partial = self._inject_vision_embeddings(partial, tokens, multimodal_train_inputs)
+        if multimodal_train_inputs is not None or self.__dict__.get("vision_tower") is not None:
+            partial = self._inject_vision_embeddings(partial, tokens, multimodal_train_inputs or {})
         blocks: list[torch.Tensor] = []
         layers = list(self.layers.values())
         for layer in layers[: self.core.start]:
@@ -380,7 +610,7 @@ class Inkling2Model(Decoder):
         for layer in layers[self.core.stop :]:
             blocks, partial = self._run_layer(layer, blocks, partial, docs)
         hidden = self.norm(block_attn_res(blocks, partial, self.output_query()))
-        if self._skip_lm_head:
+        if self._skip_lm_head or return_hidden:
             return hidden
         logits = self.lm_head(hidden)[..., : self.unpadded_vocab_size]
         cap = self.final_logit_softcapping

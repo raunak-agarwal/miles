@@ -40,13 +40,49 @@ def save_hf_checkpoint(trainer, *, hf_checkpoint: str, path: str) -> None:
 
 
 def _write_hf_checkpoint(weights: Iterator[tuple[str, torch.Tensor]], *, hf_checkpoint: str, path: str) -> None:
-    os.makedirs(path, exist_ok=True)
-    weight_map = _write_trained_shards(weights, dtypes=checkpoint_dtypes(hf_checkpoint), path=path)
-    num_trained = len(weight_map)
-    weight_map.update(_copy_untouched_tensors(hf_checkpoint, trained=set(weight_map), path=path))
-    _copy_files_outside_the_index(hf_checkpoint, path=path)
-    with open(os.path.join(path, "model.safetensors.index.json"), "w") as f:
-        json.dump({"metadata": {}, "weight_map": weight_map}, f, indent=1)
+    target = Path(path).resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staging = target.parent / f".{target.name}.tmp.{os.getpid()}"
+    if staging.exists():
+        shutil.rmtree(staging)
+    staging.mkdir(parents=True, exist_ok=False)
+    try:
+        source_dtypes = checkpoint_dtypes(hf_checkpoint)
+        weight_map = _write_trained_shards(weights, dtypes=source_dtypes, path=str(staging))
+        num_trained = len(weight_map)
+        if num_trained == 0:
+            raise RuntimeError("HF export produced 0 trained tensors; refusing to publish untouched source weights")
+        # For multimodal Inkling2 checkpoints (model.llm.* + model.visual.*), verify every text-backbone
+        # tensor in the source checkpoint was produced by the trainer rather than silently copied untouched.
+        expected_llm = {name for name in source_dtypes if name.startswith("model.llm.")}
+        if expected_llm:
+            missing_llm = sorted(expected_llm - set(weight_map))
+            if missing_llm:
+                raise RuntimeError(
+                    f"HF export missing {len(missing_llm)} trained model.llm.* tensor(s), "
+                    f"first missing: {missing_llm[:5]}"
+                )
+        weight_map.update(_copy_untouched_tensors(hf_checkpoint, trained=set(weight_map), path=str(staging)))
+        _copy_files_outside_the_index(hf_checkpoint, path=str(staging))
+        with open(staging / "model.safetensors.index.json", "w") as f:
+            json.dump({"metadata": {}, "weight_map": weight_map}, f, indent=1)
+        backup = target.parent / f".{target.name}.bak.{os.getpid()}"
+        if backup.exists():
+            shutil.rmtree(backup)
+        if target.exists():
+            os.replace(target, backup)
+        try:
+            os.replace(staging, target)
+        except Exception:
+            if backup.exists() and not target.exists():
+                os.replace(backup, target)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
     logger.info(f"saved HF checkpoint to {path}: {num_trained} trained, {len(weight_map) - num_trained} copied")
 
 

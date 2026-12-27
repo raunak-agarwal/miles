@@ -123,6 +123,10 @@ class TitanTrainer(Configurable):
             install_host_adamw(self.engine.optim)
         self.device = self.engine.device
         self.loss_fn = self.engine.loss_fn
+        self._tiled_sft_loss = False
+
+    def set_tiled_sft_loss(self, enabled: bool) -> None:
+        self._tiled_sft_loss = bool(enabled)
 
     @property
     def step(self) -> int:
@@ -170,8 +174,13 @@ class TitanTrainer(Configurable):
                 )
 
         prepared = []
+        max_ctx = self.config.training.max_context_length
         for index, batch in enumerate(batches):
             tokens, positions = batch["tokens"].flatten(), batch["position_ids"].flatten()
+            if tokens.shape[0] > max_ctx:
+                raise ValueError(
+                    f"packed microbatch of {tokens.shape[0]} tokens exceeds --seq-length {max_ctx}"
+                )
             pad = self.padded_length(tokens.shape[0]) - tokens.shape[0]
             if pad:
                 tokens = torch.nn.functional.pad(tokens, (0, pad), value=0)
@@ -281,48 +290,69 @@ class TitanTrainer(Configurable):
 
     def run_forward_backward(self, batches, loss_closure: Callable) -> list[dict]:
         batches = list(batches)
-        self.loss_fn.arm(batches, loss_closure, is_training=True)
-        prepared = self._microbatch_inputs(batches)
-        valid_masks = self._valid_token_masks(batches)
-        with routing_replay.consumption_guard(self.model_parts, len(batches)), self.parallelism.activate_spmd():
-            if self.parallelism.pp_enabled:
-                has_probe = self._pipeline_will_infer_metadata(has_backward=True)
-                self._bypass_schedule_probe(has_backward=True)
-                microbatches = self._pipeline_microbatches(prepared)
-                with self._pp_valid_token_masks(valid_masks, has_probe=has_probe):
-                    self.engine.pp_schedule.step(**microbatches)
-                for loss in microbatches["losses"] or []:
-                    self.engine.loss += loss.detach()
-            else:
-                for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
-                    self._defer_gradient_reduction(is_last_microbatch=index == len(prepared) - 1)
-                    with valid_token_mask(valid_masks[index]):
-                        pred = self.model_parts[0](inputs, **model_kwargs)
-                    loss, _ = self.loss_fn(pred, labels)
-                    del pred
-                    with spmd.no_typecheck():
-                        loss.backward()
-                    self.engine.loss += loss.detach()
-        return self.loss_fn.collect() if self.has_last_stage() else []
+        use_tiled_sft = (
+            self._tiled_sft_loss
+            and not self.parallelism.pp_enabled
+            and not self.parallelism.cp_enabled
+            and bool(getattr(self.model_parts[0], "supports_tiled_sft_loss", False))
+        )
+        self.loss_fn.arm(
+            batches,
+            loss_closure,
+            is_training=True,
+            tiled_sft_model=self.model_parts[0] if use_tiled_sft else None,
+        )
+        try:
+            prepared = self._microbatch_inputs(batches)
+            valid_masks = self._valid_token_masks(batches)
+            with routing_replay.consumption_guard(self.model_parts, len(batches)), self.parallelism.activate_spmd():
+                if self.parallelism.pp_enabled:
+                    has_probe = self._pipeline_will_infer_metadata(has_backward=True)
+                    self._bypass_schedule_probe(has_backward=True)
+                    microbatches = self._pipeline_microbatches(prepared)
+                    with self._pp_valid_token_masks(valid_masks, has_probe=has_probe):
+                        self.engine.pp_schedule.step(**microbatches)
+                    for loss in microbatches["losses"] or []:
+                        self.engine.loss += loss.detach()
+                else:
+                    for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
+                        self._defer_gradient_reduction(is_last_microbatch=index == len(prepared) - 1)
+                        with valid_token_mask(valid_masks[index]):
+                            if use_tiled_sft:
+                                pred = self.model_parts[0](inputs, **model_kwargs, return_hidden=True)
+                            else:
+                                pred = self.model_parts[0](inputs, **model_kwargs)
+                        loss, _ = self.loss_fn(pred, labels)
+                        del pred
+                        with spmd.no_typecheck():
+                            loss.backward()
+                        self.engine.loss += loss.detach()
+            return self.loss_fn.collect() if self.has_last_stage() else []
+        finally:
+            self.loss_fn.disarm()
 
     def run_forward(self, batches, compute: Callable) -> list:
         batches = list(batches)
         self.loss_fn.arm(batches, compute, is_training=False)
-        prepared = self._microbatch_inputs(batches)
-        valid_masks = self._valid_token_masks(batches)
-        with routing_replay.consumption_guard(self.model_parts, len(batches)), self.parallelism.activate_spmd():
-            if self.parallelism.pp_enabled:
-                has_probe = self._pipeline_will_infer_metadata(has_backward=False)
-                self._bypass_schedule_probe(has_backward=False)
-                with self._pp_valid_token_masks(valid_masks, has_probe=has_probe):
-                    self.engine.pp_schedule.eval(**self._pipeline_microbatches(prepared))
-            else:
-                for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
-                    with valid_token_mask(valid_masks[index]):
-                        pred = self.model_parts[0](inputs, **model_kwargs)
-                    self.loss_fn(pred, labels)
-                self._reshard_kept_params()
-        return self.loss_fn.collect() if self.has_last_stage() else []
+        try:
+            prepared = self._microbatch_inputs(batches)
+            valid_masks = self._valid_token_masks(batches)
+            with routing_replay.consumption_guard(self.model_parts, len(batches)), self.parallelism.activate_spmd():
+                if self.parallelism.pp_enabled:
+                    has_probe = self._pipeline_will_infer_metadata(has_backward=False)
+                    self._bypass_schedule_probe(has_backward=False)
+                    with self._pp_valid_token_masks(valid_masks, has_probe=has_probe):
+                        self.engine.pp_schedule.eval(**self._pipeline_microbatches(prepared))
+                else:
+                    for index, (inputs, labels, model_kwargs, _) in enumerate(prepared):
+                        with valid_token_mask(valid_masks[index]):
+                            pred = self.model_parts[0](inputs, **model_kwargs)
+                        self.loss_fn(pred, labels)
+                        del pred
+                    self._reshard_kept_params()
+            return self.loss_fn.collect() if self.has_last_stage() else []
+        finally:
+            self.loss_fn.disarm()
 
     def _defer_gradient_reduction(self, *, is_last_microbatch: bool) -> None:
         # as TrainingEngine's own loop does: params stay gathered and grads local until the last microbatch

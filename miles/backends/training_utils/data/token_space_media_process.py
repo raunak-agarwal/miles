@@ -318,7 +318,10 @@ def _sample_train_inputs(
     modalities, spans = train_inputs.pop("mm_modalities"), train_inputs.pop("mm_spans")
     mrope_positions = train_inputs.pop("mrope_positions", None)
     train_inputs.pop("mrope_position_delta", None)
-    train_inputs = {key: value.to(device) for key, value in train_inputs.items()}
+    # Cores with stage_tensors_on_cpu=True (e.g. Inkling2) keep multi-GB decoded patches on CPU until
+    # the active microbatch moves them on demand, bounding GPU memory across long rollout shards.
+    target_device = torch.device("cpu") if getattr(trainer_processor.core, "stage_tensors_on_cpu", False) else device
+    train_inputs = {key: value.to(target_device) for key, value in train_inputs.items()}
     if not with_sglang_placement:
         return train_inputs, None
     # The token index of every tower output row, from where SGLang placed each media (half-open spans).
@@ -334,7 +337,7 @@ def _sample_train_inputs(
             for start, end in media_spans
         ]
         if rows:
-            train_inputs[key] = torch.cat(rows).to(device)
+            train_inputs[key] = torch.cat(rows).to(target_device)
     return train_inputs, mrope_positions
 
 

@@ -343,16 +343,30 @@ class MultimodalSftRollout(BaseRolloutFn):
                 await self._fill(sample)
         if input.rollout_id == 0 and groups:
             sample = groups[0][0]
+            media_counts = {kind: len(refs) for kind, refs in (sample.multimodal_inputs or {}).items()}
             logger.info(
-                f"multimodal SFT: {len(groups)} episodes; the first has {len(sample.tokens)} tokens, "
-                f"{sum(sample.loss_mask)} trained, media {sample.multimodal_inputs}"
+                "multimodal SFT: %d episodes; first has %d tokens, %d trained, media_counts=%s",
+                len(groups),
+                len(sample.tokens),
+                sum(sample.loss_mask),
+                media_counts,
             )
         return RolloutFnTrainOutput(samples=groups)
 
     async def _fill(self, sample: Sample) -> None:
         messages = _through_last_turn(sample.prompt, inline=self.args.inline_media)
+        metadata = sample.metadata or {}
+        req_payload: dict[str, Any] = {"tools": metadata.get("tools")}
+        if (row_effort := metadata.get("reasoning_effort")) is not None:
+            configured_effort = (self.args.apply_chat_template_kwargs or {}).get("reasoning_effort")
+            if configured_effort is not None and str(configured_effort) != str(row_effort):
+                raise ValueError(
+                    f"Row metadata reasoning_effort={row_effort!r} conflicts with "
+                    f"--apply-chat-template-kwargs reasoning_effort={configured_effort!r}"
+                )
+            req_payload["chat_template_kwargs"] = {"reasoning_effort": row_effort}
         # Resolved as the session server resolves a new trajectory's first request.
-        request = self.tito.resolve_request_args({"tools": (sample.metadata or {}).get("tools")}, turn_args=None)
+        request = self.tito.resolve_request_args(req_payload, turn_args=None)
         tokens, mask = render_episode(self.tito, messages, template_args=extract_template_args(request))
         # The data source already wrote each row's media to shared paths, or under --inline-media to data URLs.
         media = collect_media_refs(messages, None, inline=self.args.inline_media)
@@ -361,6 +375,13 @@ class MultimodalSftRollout(BaseRolloutFn):
             tokens, mask, media_ends = await _expand_media(self._expander_for(media), tokens, mask, media)
         max_seq_len = lower_limit(self.args.max_seq_len, sample.max_seq_len)
         if max_seq_len is not None:
+            if len(tokens) > max_seq_len:
+                if metadata.get("paired_set_sha256") is not None:
+                    raise ValueError(
+                        f"Paired SFT episode length {len(tokens)} exceeds --max-seq-len {max_seq_len}; "
+                        "refusing to truncate a frozen paired export"
+                    )
+                sample.status = Sample.Status.TRUNCATED
             tokens, mask, media = _cut_to_length(tokens, mask, media, media_ends, max_seq_len)
         trained_from = mask.index(1) if 1 in mask else len(mask) - 1
         sample.tokens = tokens
@@ -368,6 +389,12 @@ class MultimodalSftRollout(BaseRolloutFn):
         sample.loss_mask = mask[trained_from:]
         sample.multimodal_inputs = media
         sample.reward = 0
+        row_weight = metadata.get("row_weight", metadata.get("trial_weight"))
+        if row_weight is not None:
+            weight_val = float(row_weight)
+            if not (weight_val > 0.0 and torch.isfinite(torch.tensor(weight_val))):
+                raise ValueError(f"Invalid SFT sample weight: {row_weight!r}")
+            sample.train_metadata = {**(sample.train_metadata or {}), "sample_weight": weight_val}
 
     def _expander_for(self, media: Mapping[str, list[str]]) -> MediaExpander:
         if self.processor_args is None:

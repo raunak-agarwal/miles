@@ -231,7 +231,9 @@ def test_pixel_sensitivity_frozen_vision_tower_and_mixed_microbatch(
     _, model = random_model(tmp_path / "ckpt")
     model = as_trained(model)
     tower = _tiny_vision_tower()
-    model.attach_frozen_vision_tower(tower)
+    # Use tiny model vocab (<128) with synthetic image placeholder token id 115
+    img_tok = 115
+    model.attach_frozen_vision_tower(tower, image_placeholder_token_id=img_tok)
 
     # Frozen tower must stay outside parameters(), state_dict(), and project_row_norms()
     assert not any("vision_tower" in k for k in model.state_dict())
@@ -243,8 +245,6 @@ def test_pixel_sensitivity_frozen_vision_tower_and_mixed_microbatch(
     img_b_blue = _make_png(tmp_path / "img_b_blue.png", (30, 60, 220), (80, 80))  # 4 patches
     img_b_green = _make_png(tmp_path / "img_b_green.png", (30, 210, 60), (80, 80))  # 4 patches
 
-    # Use tiny model vocab (<128) with synthetic image placeholder token id 115
-    img_tok = 115
     core = Inkling2TokenSpaceCore(image_token_id=img_tok)
     trainer_proc = TrainerProcessor(core=core, image_device=None)
 
@@ -450,3 +450,440 @@ def test_arguments_accept_torchtitan_inkling2_token_space_and_reject_others() ->
         _check_multimodal_token_space_processing_args(
             SimpleNamespace(**base, titan_model_name="glm5_next", debug_train_only=True), sglang=sglang_ok
         )
+
+
+def test_sparse_block_mask_matches_dense_reference_exactly() -> None:
+    """P0.2: sparse BlockMask.from_kv_blocks matches PyTorch's create_block_mask and exact token mask."""
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    from miles.backends.torchtitan_utils.models.inkling2.layers import PackedDocs
+
+    # Packed multi-doc sequence with mid-block doc boundaries, non-128-multiple length (1300),
+    # and a 1150-token doc that crosses the exact 1023/1024 sliding-window boundary.
+    lengths = [1150, 73, 77]
+    positions = torch.cat([torch.arange(n, dtype=torch.long) for n in lengths])
+    docs = PackedDocs.build(positions, n_floor=1024, alpha=0.1)
+    t = positions.numel()
+    idx = torch.arange(t)
+
+    for window in (None, 1023, 127, 256):
+        bm = docs.block_mask(window)
+
+        def ref_mask_mod(b, h, q_idx, kv_idx, _w=window):
+            keep = (q_idx >= kv_idx) & (docs.doc_ids[q_idx] == docs.doc_ids[kv_idx])
+            if _w is not None:
+                keep = keep & (q_idx - kv_idx <= _w)
+            return keep
+
+        ref_bm = create_block_mask(ref_mask_mod, 1, 1, t, t, device=positions.device, _compile=False)
+        # Every block classification (0=empty, 1=partial, 2=full) matches PyTorch's dense create_block_mask.
+        assert torch.equal(bm.to_dense(), ref_bm.to_dense()), f"BlockMask mismatch for window={window}"
+        # Reconstruct full [T, T] token mask from bm's block classification + mask_mod and verify against exact dense ref.
+        dist_mat = idx[:, None] - idx[None, :]
+        expected = (dist_mat >= 0) & (docs.doc_ids[:, None] == docs.doc_ids[None, :])
+        if window is not None:
+            expected = expected & (dist_mat <= window)
+        block_grid = bm.to_dense()[0, 0]
+        bs = bm.BLOCK_SIZE[0]
+        reconstructed = torch.zeros((t, t), dtype=torch.bool)
+        for qb in range(block_grid.shape[0]):
+            q0, q1 = qb * bs, min((qb + 1) * bs, t)
+            for kb in range(block_grid.shape[1]):
+                code = int(block_grid[qb, kb].item())
+                if code == 0:
+                    continue
+                k0, k1 = kb * bs, min((kb + 1) * bs, t)
+                if code == 2:
+                    reconstructed[q0:q1, k0:k1] = True
+                else:
+                    q_sub = torch.arange(q0, q1)[:, None]
+                    k_sub = torch.arange(k0, k1)[None, :]
+                    reconstructed[q0:q1, k0:k1] = bm.mask_mod(0, 0, q_sub, k_sub)
+        assert torch.equal(reconstructed, expected), f"Token mask mismatch for window={window}"
+
+
+@pytest.mark.parametrize("calculate_per_token_loss", [False, True])
+def test_tiled_sft_loss_matches_dense_and_honors_sample_weights(
+    tmp_path: Path, calculate_per_token_loss: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0.1 & P1.7: tiled SFT LM-head matches dense Fp32OutLinear+softcap+sft_loss_function on loss,
+    hidden grads, and lm_head.weight grads, including unequal sample_weights and zero-supervised microbatches."""
+    from miles.backends.training_utils.data.context_parallel import get_sum_of_sample_mean
+    from miles.backends.training_utils.loss.hub import math_utils
+    from miles.backends.training_utils.loss.hub.losses import sft_loss_function
+
+    _set_single_rank_parallel_state()
+    # Single-rank CPU test without init_process_group: replace vocab-parallel all_reduce CE with exact local CE.
+    monkeypatch.setattr(
+        math_utils,
+        "vocab_parallel_cross_entropy",
+        lambda logits, target, _group: torch.nn.functional.cross_entropy(
+            logits.reshape(-1, logits.shape[-1]).float(), target.reshape(-1), reduction="none"
+        ).reshape(target.shape),
+    )
+    _, model = random_model(tmp_path / "ckpt")
+    model = as_trained(model)
+    model.eval()
+
+    torch.manual_seed(42)
+    t1, t2 = 14, 18
+    unconcat_tokens = [
+        torch.randint(0, model.unpadded_vocab_size, (t1,), dtype=torch.long),
+        torch.randint(0, model.unpadded_vocab_size, (t2,), dtype=torch.long),
+    ]
+    total_lengths = [t1, t2]
+    response_lengths = [10, 12]
+    loss_masks = [
+        torch.tensor([1, 1, 0, 0, 1, 1, 1, 0, 1, 1], dtype=torch.int),
+        torch.tensor([0, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 1], dtype=torch.int),
+    ]
+    sample_weights = [1.0, 0.5]
+    hidden_base = torch.randn(t1 + t2, model.config.dim, dtype=torch.bfloat16)
+
+    args = Namespace(
+        loss_type="sft_loss",
+        qkv_format="thd",
+        allgather_cp=False,
+        true_on_policy_mode=False,
+        rollout_temperature=1.0,
+        log_probs_backend="torch",
+        log_probs_chunk_size=3,  # force multiple tiles across 15 supervised tokens
+        recompute_loss_function=False,
+        debug_unified_grad_fused_logprob=False,
+        train_backend="torchtitan",
+        backend=Namespace(calculate_per_token_loss=calculate_per_token_loss, bf16=True, fp16=False),
+    )
+
+    def _make_batch(weights: list[float] | None, masks: list[torch.Tensor]) -> dict:
+        b = {
+            "unconcat_tokens": unconcat_tokens,
+            "total_lengths": total_lengths,
+            "response_lengths": response_lengths,
+            "loss_masks": masks,
+        }
+        if weights is not None:
+            b["sample_weights"] = weights
+        return b
+
+    # Dense reference path
+    h_dense = hidden_base.clone().detach().requires_grad_(True)
+    model.zero_grad(set_to_none=True)
+    raw_logits = model.lm_head(h_dense)[..., : model.unpadded_vocab_size]
+    cap = model.final_logit_softcapping
+    logits_dense = (cap * torch.tanh(raw_logits / cap) if cap else raw_logits).unsqueeze(0)
+    batch_dense = _make_batch(sample_weights, loss_masks)
+    reducer = get_sum_of_sample_mean(total_lengths, response_lengths, loss_masks, calculate_per_token_loss, "thd")
+    loss_dense, _ = sft_loss_function(args, batch_dense, logits_dense, reducer)
+    loss_dense.backward()
+    grad_h_dense = h_dense.grad.clone()
+    grad_w_dense = model.lm_head.weight.grad.clone()
+
+    # Tiled path through sft_loss_function dispatch
+    h_tiled = hidden_base.clone().detach().requires_grad_(True)
+    model.zero_grad(set_to_none=True)
+    batch_tiled = {**_make_batch(sample_weights, loss_masks), "tiled_sft_model": model}
+    loss_tiled, _ = sft_loss_function(args, batch_tiled, h_tiled.unsqueeze(0), reducer)
+    loss_tiled.backward()
+    grad_h_tiled = h_tiled.grad.clone()
+    grad_w_tiled = model.lm_head.weight.grad.clone()
+
+    torch.testing.assert_close(loss_tiled, loss_dense, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(grad_h_tiled, grad_h_dense, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(grad_w_tiled, grad_w_dense, rtol=2e-2, atol=2e-2)
+
+    # Exact 2:1 weighting ratio check on identical duplicate samples with weights [1.0, 0.5]
+    h_w = torch.cat([hidden_base[:t1], hidden_base[:t1]], dim=0).detach().requires_grad_(True)
+    model.zero_grad(set_to_none=True)
+    batch_dup = {
+        "unconcat_tokens": [unconcat_tokens[0], unconcat_tokens[0]],
+        "total_lengths": [t1, t1],
+        "response_lengths": [response_lengths[0], response_lengths[0]],
+        "loss_masks": [loss_masks[0], loss_masks[0]],
+        "sample_weights": [1.0, 0.5],
+        "tiled_sft_model": model,
+    }
+    loss_dup, _ = sft_loss_function(args, batch_dup, h_w.unsqueeze(0), reducer)
+    loss_dup.backward()
+    torch.testing.assert_close(h_w.grad[:t1].float(), 2.0 * h_w.grad[t1:].float(), rtol=1e-2, atol=1e-2)
+
+    # Zero-supervised microbatch still executes lm_head once and produces zero finite grads
+    lm_head_calls = 0
+    orig_lm_head_fwd = model.lm_head.forward
+
+    def _counting_fwd(*f_args, **f_kwargs):
+        nonlocal lm_head_calls
+        lm_head_calls += 1
+        return orig_lm_head_fwd(*f_args, **f_kwargs)
+
+    model.lm_head.forward = _counting_fwd
+    h_zero = hidden_base.clone().detach().requires_grad_(True)
+    model.zero_grad(set_to_none=True)
+    zero_masks = [torch.zeros_like(m) for m in loss_masks]
+    batch_zero = {**_make_batch(sample_weights, zero_masks), "tiled_sft_model": model}
+    loss_zero, _ = sft_loss_function(args, batch_zero, h_zero.unsqueeze(0), reducer)
+    loss_zero.backward()
+    assert lm_head_calls == 1
+    assert loss_zero.item() == 0.0
+    assert h_zero.grad.abs().sum().item() == 0.0
+    assert model.lm_head.weight.grad.abs().sum().item() == 0.0
+
+
+def test_strict_vision_placement_and_adjacent_token_space_core(tmp_path: Path) -> None:
+    """P2.1 & P2.2: _inject_vision_embeddings rejects malformed placements and Inkling2TokenSpaceCore
+    handles adjacent images cleanly while validating offsets and stray placeholders."""
+    from miles.backends.torchtitan_utils.models.inkling2.vision import encode_images_chunked
+
+    _, model = random_model(tmp_path / "ckpt")
+    model = as_trained(model)
+    tower = _tiny_vision_tower()
+    img_tok = 115
+    model.attach_frozen_vision_tower(tower, image_placeholder_token_id=img_tok)
+
+    partial = torch.zeros(12, model.config.dim, dtype=torch.bfloat16)
+    tokens = torch.tensor([1, 2, img_tok, img_tok, img_tok, img_tok, 3, 4, 5, 6, 7, 8], dtype=torch.long)
+    patches = torch.zeros(4, 2, 40, 40, 3, dtype=torch.bfloat16)
+    grid = torch.tensor([[1, 2, 2]], dtype=torch.int64)
+
+    # Missing media when placeholder tokens exist
+    with pytest.raises(ValueError, match="missing vision_patches_bthwc"):
+        model._inject_vision_embeddings(partial, tokens, {})
+    # Duplicate positions
+    with pytest.raises(ValueError, match="do not match"):
+        model._inject_vision_embeddings(
+            partial, tokens, {"vision_patches_bthwc": patches, "vision_grid_thw": grid, "mm_image_positions": torch.tensor([2, 2, 4, 5])}
+        )
+    # Unsorted positions
+    with pytest.raises(ValueError, match="do not match"):
+        model._inject_vision_embeddings(
+            partial, tokens, {"vision_patches_bthwc": patches, "vision_grid_thw": grid, "mm_image_positions": torch.tensor([5, 4, 3, 2])}
+        )
+    # Text-position overwrite
+    with pytest.raises(ValueError, match="do not match"):
+        model._inject_vision_embeddings(
+            partial, tokens, {"vision_patches_bthwc": patches, "vision_grid_thw": grid, "mm_image_positions": torch.tensor([0, 1, 2, 3])}
+        )
+    # Float dtype positions
+    with pytest.raises(ValueError, match="1D integer tensor"):
+        model._inject_vision_embeddings(
+            partial,
+            tokens,
+            {"vision_patches_bthwc": patches, "vision_grid_thw": grid, "mm_image_positions": torch.tensor([2.0, 3.0, 4.0, 5.0])},
+        )
+    # Media supplied when sequence has NO image placeholders
+    text_only = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], dtype=torch.long)
+    with pytest.raises(ValueError, match="no image placeholder tokens"):
+        model._inject_vision_embeddings(
+            partial, text_only, {"vision_patches_bthwc": patches, "vision_grid_thw": grid, "mm_image_positions": torch.tensor([2, 3, 4, 5])}
+        )
+
+    # Outer whole-image chunker works on any tower (even one without internal chunking)
+    call_grids: list[list[list[int]]] = []
+
+    class _NoChunkTower(torch.nn.Module):
+        def forward(self, p: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+            call_grids.append(g.tolist())
+            return p[:, 0, 0, 0, :2].float()
+
+    p3 = torch.randn(10, 2, 40, 40, 3, dtype=torch.bfloat16)
+    g3 = torch.tensor([[1, 2, 2], [1, 1, 2], [1, 2, 2]], dtype=torch.int64)  # 4, 2, 4 patches
+    out_chunked = encode_images_chunked(_NoChunkTower(), p3, g3, max_patches=6)
+    assert call_grids == [[[1, 2, 2], [1, 1, 2]], [[1, 2, 2]]]
+    assert torch.equal(out_chunked, p3[:, 0, 0, 0, :2].float())
+
+    # Adjacent images in Inkling2TokenSpaceCore (both expansion & rebuild) + bounds validation
+    core = Inkling2TokenSpaceCore(image_token_id=img_tok)
+    assert core.stage_tensors_on_cpu is True
+    p_a = _make_png(tmp_path / "adj_a.png", (200, 10, 10), (80, 80))  # 4 patches
+    p_b = _make_png(tmp_path / "adj_b.png", (10, 200, 10), (40, 80))  # 2 patches
+    adj_expanded = asyncio.run(core.process(image_data=[p_a, p_b], input_ids=[1, img_tok, img_tok, 2]))
+    assert adj_expanded["input_ids"][0].tolist() == [1] + [img_tok] * 6 + [2]
+    assert adj_expanded["mm_spans"] == [[(1, 5)], [(5, 7)]]
+    # Rebuild mode on those adjacent expanded tokens
+    adj_rebuilt = asyncio.run(
+        core.process(
+            image_data=[p_a, p_b],
+            input_ids=adj_expanded["input_ids"][0].tolist(),
+            mm_token_expansion_start_len=len(adj_expanded["input_ids"][0]),
+        )
+    )
+    assert adj_rebuilt["mm_spans"] == [[(1, 5)], [(5, 7)]]
+    # Bounds check & empty-image_data check on full sequence
+    with pytest.raises(ValueError, match="out of bounds"):
+        asyncio.run(core.process(image_data=[], input_ids=[1, 2], mm_token_expansion_start_len=5))
+    with pytest.raises(ValueError, match="no image_data"):
+        asyncio.run(core.process(image_data=[], input_ids=[img_tok, 2], mm_token_expansion_start_len=2))
+
+
+def test_privacy_redaction_canaries_and_sft_runtime_guards(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """P1.1, P1.4, P1.5, P1.7, P1.8, P1.9, P1.10, P1.11: zero PHI/base64 leaks in logs & exceptions,
+    SFT skips redundant scoring pass, RLLossAdapter disarms, and CLI/rollout guards fire loudly."""
+    import logging
+
+    from miles.backends.torchtitan_utils.arguments import validate_torchtitan_args
+    from miles.backends.torchtitan_utils.loss import RLLossAdapter
+    from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
+    from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data
+    from miles.utils.media_refs import materialize_media_ref
+
+    # 1) media_refs redaction canaries
+    secret_path = str(tmp_path / "SECRET_PATIENT_MRN_998877.png")
+    with pytest.raises(FileNotFoundError) as exc_nf:
+        materialize_media_ref(secret_path, media_dir=None)
+    assert "SECRET_PATIENT_MRN_998877" not in str(exc_nf.value)
+
+    secret_data_url = "data:image/png;SECRET_BASE64_CANARY_XYZ"
+    with pytest.raises(ValueError) as exc_du:
+        materialize_media_ref(secret_data_url, media_dir=None)
+    assert "SECRET_BASE64_CANARY_XYZ" not in str(exc_du.value)
+
+    secret_remote = "https://internal.hospital/SECRET_STUDY_443322.png"
+    with pytest.raises(ValueError) as exc_rem:
+        materialize_media_ref(secret_remote, media_dir=None)
+    assert "SECRET_STUDY_443322" not in str(exc_rem.value)
+
+    # 2) RLLossAdapter.collect() & disarm() drop batch references
+    adapter = RLLossAdapter(RLLossAdapter.Config())
+    dummy_batches = [{"tokens": torch.zeros(4, dtype=torch.long), "multimodal_train_inputs": {"k": torch.ones(2)}}]
+    adapter.arm(dummy_batches, lambda pred, b: (pred.sum(), {"loss": 1.0}), is_training=True)
+    adapter(torch.ones(4), torch.zeros(1, dtype=torch.long))
+    assert adapter.collect() == [{"loss": 1.0}]
+    assert adapter._batches is None and adapter._closure is None and adapter._tiled_sft_model is None
+
+    # 3) TorchNativeTrainRayActor._score_rollout skips actor/ref log_probs under --loss-type sft_loss
+    _set_single_rank_parallel_state()
+
+    class _DummyActor(TorchNativeTrainRayActor):
+        backend_name = "torchtitan"
+
+    actor = _DummyActor.__new__(_DummyActor)
+    actor.args = Namespace(
+        loss_type="sft_loss",
+        multimodal_token_space_processing=False,
+        qkv_format="thd",
+        use_dynamic_batch_size=False,
+        use_dynamic_global_batch_size=False,
+        micro_batch_size=1,
+        global_batch_size=1,
+        skip_actor_forward_only=False,
+        use_rollout_routing_replay=False,
+        use_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        backend=Namespace(global_batch_size=1, micro_batch_size=1),
+    )
+    actor.model_parts = [torch.nn.Linear(2, 2)]
+    actor.output_store = None
+    actor.ref_runner = SimpleNamespace(forward_only_step=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("ref called!")))
+    actor._log_probs = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("_log_probs called!"))
+    rollout_data = {
+        "tokens": [torch.tensor([1, 2, 3, 4], dtype=torch.long)],
+        "loss_masks": [torch.tensor([1, 1], dtype=torch.int)],
+        "total_lengths": [4],
+        "response_lengths": [2],
+    }
+    runner = SimpleNamespace(forward_only_step=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("runner called!")))
+    data_iter, num_mbs = actor._score_rollout(runner, rollout_data)
+    assert num_mbs == [1] and data_iter is not None
+
+    # 4) sample_weights propagation through convert_samples_to_train_data
+    s1 = Sample(tokens=[1, 2, 3], response_length=2, loss_mask=[1, 1], reward=0.0, index=0, train_metadata={"sample_weight": 1.0})
+    s2 = Sample(tokens=[1, 2, 3], response_length=2, loss_mask=[1, 1], reward=0.0, index=1, train_metadata={"sample_weight": 0.5})
+    conv_args = Namespace(
+        reward_key=None,
+        length_penalty_coeff=0.0,
+        reward_normalization=False,
+        advantage_estimator="grpo",
+        enable_sample_ownership_checker=False,
+        use_output_store=False,
+        rollout_top_logprobs_num=0,
+        use_rollout_routing_replay=False,
+        use_rollout_indexer_replay=False,
+        multimodal_token_space_processing=False,
+        use_dynamic_global_batch_size=False,
+        disable_rewards_normalization=True,
+        rewards_normalization=False,
+        custom_reward_post_process_path=None,
+        use_tis=False,
+        n_samples_per_prompt=1,
+        use_length_penalty=False,
+        overlong_buffer_len=0,
+        overlong_penalty_factor=0.0,
+        overlong_reward_penalty=False,
+        ci_test=False,
+    )
+    td = convert_samples_to_train_data(conv_args, [s1, s2], {}, None, None)
+    assert td["sample_weights"] == [1.0, 0.5]
+
+    # 5) TorchTitan CLI guards: max_seq_len=None & rollout_max_response_len=None no longer crashes with TypeError;
+    #    --save-hf without --save fails loudly.
+    base_cli = Namespace(
+        titan_row_norm_projection=False,
+        titan_model_name="inkling2",
+        context_parallel_size=1,
+        max_seq_len=None,
+        seq_length=4096,
+        rollout_max_response_len=None,
+        save_hf="/tmp/hf_out",
+        save=None,
+    )
+    with pytest.raises(ValueError, match="--save-hf requires --save"):
+        validate_torchtitan_args(base_cli)
+
+    # 6) MultimodalSftRollout log redaction canary + effort mismatch + paired truncation guard
+    if REAL_INKLING2_MINI_DIR.is_dir() and REAL_FIXTURE_JSONL.is_file():
+        from miles.utils.chat_template_utils.tito_tokenizer import resolve_fixed_chat_template
+        from miles.utils.processing_utils import load_tokenizer
+
+        fixed_tpl, _ = resolve_fixed_chat_template("inkling")
+        tokenizer = load_tokenizer(str(REAL_INKLING2_MINI_DIR), chat_template_path=fixed_tpl, trust_remote_code=True)
+        row0 = json.loads(REAL_FIXTURE_JSONL.read_text(encoding="utf-8").splitlines()[0])
+        canary_path = _make_png(tmp_path / "CANARY_PATIENT_SLICE_77.png", (99, 10, 10), (80, 80))
+        # Replace first image path with our canary path and run under inline_media=True
+        for msg in row0["messages"]:
+            if isinstance(msg.get("content"), list):
+                for part in msg["content"]:
+                    if part.get("type") == "image_url":
+                        part["image_url"]["url"] = canary_path
+                        break
+        sample = Sample(
+            prompt=row0["messages"],
+            metadata={**row0["metadata"], "tools": row0["tools"], "row_weight": 0.5, "paired_set_sha256": "abc123"},
+        )
+        args_roll = Namespace(
+            hf_checkpoint=str(REAL_INKLING2_MINI_DIR),
+            chat_template_path=fixed_tpl,
+            tito_model="inkling",
+            apply_chat_template_kwargs={"reasoning_effort": "max"},
+            multimodal_token_space_processing=True,
+            inline_media=True,
+            rollout_batch_size=1,
+            max_seq_len=400000,
+            sglang=_sglang_config(enable_tsp=True),
+        )
+        rollout = MultimodalSftRollout(
+            RolloutFnConstructorInput(args=args_roll, data_source=SimpleNamespace(get_samples=lambda n: [[sample]]))
+        )
+        with caplog.at_level(logging.INFO, logger="miles.rollout.multimodal_sft_rollout"):
+            out = asyncio.run(rollout(RolloutFnTrainInput(rollout_id=0)))
+        log_text = "\n".join(r.getMessage() for r in caplog.records)
+        assert "CANARY_PATIENT_SLICE_77" not in log_text
+        assert "data:image/png;base64," not in log_text
+        assert "media_counts={'images': 2}" in log_text
+        assert out.samples[0][0].train_metadata["sample_weight"] == 0.5
+
+        # Paired truncation must refuse loudly
+        args_short = Namespace(**{**vars(args_roll), "max_seq_len": 100})
+        rollout_short = MultimodalSftRollout(
+            RolloutFnConstructorInput(args=args_short, data_source=SimpleNamespace(get_samples=lambda n: [[sample]]))
+        )
+        with pytest.raises(ValueError, match="refusing to truncate a frozen paired export"):
+            asyncio.run(rollout_short(RolloutFnTrainInput(rollout_id=0)))
+
+        # Conflicting reasoning_effort must refuse loudly
+        args_bad_eff = Namespace(**{**vars(args_roll), "apply_chat_template_kwargs": {"reasoning_effort": "low"}})
+        rollout_bad_eff = MultimodalSftRollout(
+            RolloutFnConstructorInput(args=args_bad_eff, data_source=SimpleNamespace(get_samples=lambda n: [[sample]]))
+        )
+        with pytest.raises(ValueError, match="conflicts with --apply-chat-template-kwargs"):
+            asyncio.run(rollout_bad_eff(RolloutFnTrainInput(rollout_id=0)))

@@ -56,6 +56,7 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "lineage_output_counts": ValueSpec(codec="ndarray", dtype="int64"),
     "rollout_ids": ValueSpec(codec="ndarray", dtype="int64"),
     "rollout_mask_sums": ValueSpec(codec="ndarray", dtype="int64"),
+    "sample_weights": ValueSpec(codec="ndarray", dtype="float32"),
     "multimodal_train_inputs": ValueSpec(codec="ragged_tensor_dict"),
     "multimodal_inputs": ValueSpec(codec="msgpack_ragged"),
     "prompt": ValueSpec(codec="msgpack_ragged"),
@@ -214,6 +215,10 @@ def convert_samples_to_train_data(
 
     if samples[0].train_metadata is not None:
         train_data["metadata"] = [sample.train_metadata for sample in samples]
+    if any((sample.train_metadata or {}).get("sample_weight") is not None for sample in samples):
+        train_data["sample_weights"] = [
+            float((sample.train_metadata or {}).get("sample_weight", 1.0)) for sample in samples
+        ]
 
     if any(sample.multimodal_train_inputs is not None for sample in samples):
         train_data["multimodal_train_inputs"] = [sample.multimodal_train_inputs for sample in samples]

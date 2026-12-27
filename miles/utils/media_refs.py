@@ -203,27 +203,28 @@ def materialize_media_ref(source: Any, media_dir: str | None, *, inline: bool = 
         header, _, payload = source.partition(",")
         return f"{header},{''.join(payload.split())}"  # SGLang refuses the line breaks MIME encoders add
     if source.startswith(("http://", "https://")):
+        scheme = source.split("://", 1)[0]
         raise ValueError(
-            f"Remote media URLs are not supported: {source}; download the media to a filesystem shared with every "
-            "SGLang engine and reference its path, or send it as a data URL."
+            f"Remote media URLs are not supported (scheme={scheme!r}); download the media to a filesystem shared with "
+            "every SGLang engine and reference its path, or send it as a data URL."
         )
     # Not resolve(): engines and trainer ranks mount the path as written, not the target of a symlink on this node.
     path = Path(os.path.abspath(source.removeprefix("file://")))
     if not path.is_file():
-        raise FileNotFoundError(f"Media file not found: {source}")
+        raise FileNotFoundError("Media file not found")
     if inline:
         mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         return _store_media_bytes(path.read_bytes(), mime_type, None, inline=True)
     with open(path, "rb") as f:
         if not f.read(1):
-            raise ValueError(f"Media file is empty: {source}")
+            raise ValueError("Media file is empty")
     return str(path)
 
 
 def _data_url_bytes(url: str) -> bytes:
     header, comma, payload = url.partition(",")
     if not comma or not header.endswith(";base64"):
-        raise ValueError(f"Unsupported data URL, expected data:<type>;base64,<payload>: {url[:64]}")
+        raise ValueError("Unsupported data URL, expected data:<type>;base64,<payload>")
     try:
         data = base64.b64decode("".join(payload.split()), validate=True)  # MIME encoders wrap lines
     except binascii.Error as e:
